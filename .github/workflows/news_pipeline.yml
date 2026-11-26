@@ -1,0 +1,116 @@
+name: Automated AI News Publishing Pipeline ($0 Budget)
+
+on:
+  schedule:
+    # Runs automatically every 30 minutes (24/7/365 with $0 cost on GitHub Actions)
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Run in DRY_RUN mode (true/false)'
+        required: true
+        default: 'true'
+      limit:
+        description: 'Max articles to process'
+        required: true
+        default: '2'
+
+concurrency:
+  group: news-pipeline-run
+  cancel-in-progress: false
+
+jobs:
+  run-news-pipeline:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # Allows committing the updated SQLite tracking database back
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+          cache: 'pip'
+
+      - name: Install System Dependencies (FFmpeg & Bengali Unicode Fonts)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            ffmpeg \
+            libraqm-dev \
+            fonts-beng \
+            fonts-beng-extra \
+            fonts-lohit-beng-bengali
+
+      - name: Install Python Packages
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r pipeline/requirements.txt
+
+      - name: Download & Verify Bengali Fonts
+        run: |
+          python pipeline/setup_fonts.py
+
+      - name: Execute News Publishing Pipeline
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+          MAX_ARTICLES_PER_RUN: ${{ github.event.inputs.limit || '2' }}
+          # Distribution credentials (configured in GitHub Repository Secrets)
+          WORDPRESS_URL: ${{ secrets.WORDPRESS_URL }}
+          WORDPRESS_USERNAME: ${{ secrets.WORDPRESS_USERNAME }}
+          WORDPRESS_APP_PASSWORD: ${{ secrets.WORDPRESS_APP_PASSWORD }}
+          # Custom Go + Node.js / Vercel / Render Website with Neon DB
+          CUSTOM_API_URL: ${{ secrets.CUSTOM_API_URL }}
+          CUSTOM_API_SECRET: ${{ secrets.CUSTOM_API_SECRET }}
+          # Facebook Meta Graph API
+          FACEBOOK_PAGE_ID: ${{ secrets.FACEBOOK_PAGE_ID }}
+          FACEBOOK_ACCESS_TOKEN: ${{ secrets.FACEBOOK_ACCESS_TOKEN }}
+          # YouTube Data API v3 (Automated Headless Shorts Upload)
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+          YOUTUBE_PRIVACY_STATUS: ${{ secrets.YOUTUBE_PRIVACY_STATUS || 'public' }}
+          BRAND_NAME: 'Potrica'
+        run: |
+          cd pipeline
+          python run_pipeline.py --limit 2
+
+      - name: Execute Automated Daily Routine & Weather Facebook Post
+        if: always()
+        env:
+          FACEBOOK_PAGE_ID: ${{ secrets.FACEBOOK_PAGE_ID }}
+          FACEBOOK_ACCESS_TOKEN: ${{ secrets.FACEBOOK_ACCESS_TOKEN }}
+        run: |
+          cd pipeline
+          python daily_routine.py --auto --post
+
+      - name: Upload Output Artifacts (Photo Cards, MP4 Shorts, Audio)
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: news-artifacts-${{ github.run_id }}
+          path: |
+            pipeline/output/*.png
+            pipeline/output/*.mp4
+            pipeline/output/*.mp3
+            pipeline/output/*.srt
+            pipeline/output/*.json
+          retention-days: 7
+
+      - name: Commit & Push SQLite State (Prevent Duplicate Re-Scrapes)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add pipeline/data/news_pipeline.db
+          if git diff --staged --quiet; then
+            echo "No new articles tracked in SQLite. Nothing to commit."
+          else
+            git commit -m "chore(db): update news tracking database [skip ci]"
+            git push
+          fi

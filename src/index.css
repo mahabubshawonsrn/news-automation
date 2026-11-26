@@ -1,0 +1,11 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  body {
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  }
+  .font-bengali {
+    font-family: 'Hind Siliguri', 'Noto Serif Bengali', system-ui, sans-serif;
+  }
+}
