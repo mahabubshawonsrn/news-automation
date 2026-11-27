@@ -434,19 +434,29 @@ class DailyRoutineManager:
         img = Image.alpha_composite(img, scrim)
         draw = ImageDraw.Draw(img)
 
-        # 3. Load Fonts
-        font_path = self.fonts_dir / "Kalpurush.ttf"
-        if not font_path.exists():
-            font_path = self.fonts_dir / "NotoSansBengali-Bold.ttf"
+        # 3. Load Validated Bengali TrueType Fonts (Hind Siliguri / Noto Sans Bengali / Kalpurush + Raqm)
+        from setup_fonts import load_bengali_font
 
-        try:
-            head_font = ImageFont.truetype(str(font_path), size=52, layout_engine=ImageFont.Layout.RAQM)
-            sub_font = ImageFont.truetype(str(font_path), size=28, layout_engine=ImageFont.Layout.RAQM)
-            badge_font = ImageFont.truetype(str(font_path), size=22, layout_engine=ImageFont.Layout.RAQM)
-        except Exception:
-            head_font = ImageFont.load_default()
-            sub_font = head_font
-            badge_font = head_font
+        head_font = load_bengali_font(50)
+        sub_font = load_bengali_font(28)
+        badge_font = load_bengali_font(24)
+
+        def wrap_lines(text: str, font_obj: Any, max_w: int) -> list:
+            words = (text or "").strip().split()
+            if not words:
+                return []
+            lines, cur = [], []
+            for w in words:
+                cand = " ".join(cur + [w])
+                bb = draw.textbbox((0, 0), cand, font=font_obj)
+                if (bb[2] - bb[0]) <= max_w or not cur:
+                    cur.append(w)
+                else:
+                    lines.append(" ".join(cur))
+                    cur = [w]
+            if cur:
+                lines.append(" ".join(cur))
+            return lines
 
         # 4. Draw Category / Routine Badge (Top Left) + Page Branding/Logo (Top Right)
         brand_name = (page_profile or {}).get("name") or config.BRAND_NAME
@@ -458,10 +468,10 @@ class DailyRoutineManager:
             accent_rgb = (220, 38, 38)
 
         badge_bbox = draw.textbbox((0, 0), badge, font=badge_font)
-        badge_w = (badge_bbox[2] - badge_bbox[0]) + 32
-        badge_h = (badge_bbox[3] - badge_bbox[1]) + 16
-        draw.rounded_rectangle([60, 45, 60 + badge_w, 45 + badge_h], radius=6, fill=(*accent_rgb, 240))
-        draw.text((76, 52), badge, font=badge_font, fill=(255, 255, 255))
+        badge_w = (badge_bbox[2] - badge_bbox[0]) + 36
+        badge_h = (badge_bbox[3] - badge_bbox[1]) + 20
+        draw.rounded_rectangle([60, 45, 60 + badge_w, 45 + badge_h], radius=8, fill=(*accent_rgb, 240))
+        draw.text((78, 52), badge, font=badge_font, fill=(255, 255, 255))
 
         # Brand Logo + Name (Top Right)
         logo_drawn = False
@@ -494,17 +504,31 @@ class DailyRoutineManager:
             name_w = name_bbox[2] - name_bbox[0]
             draw.text((width - 60 - name_w, 52), brand_name, font=badge_font, fill=(255, 255, 255, 235))
 
-        # 5. Kicker & Headline (Bottom Left)
-        total_h = 130
-        start_y = height - 190
-        draw.rounded_rectangle([60, start_y, 68, start_y + total_h], radius=4, fill=(250, 204, 21, 255))
+        # 5. Wrapped Kicker, Headline & Subtext (Bottom Left)
+        max_text_w = width - 160
+        head_lines = wrap_lines(headline, head_font, max_text_w)
+        if len(head_lines) > 2:
+            head_font = load_bengali_font(40)
+            head_lines = wrap_lines(headline, head_font, max_text_w)[:3]
+        sub_lines = wrap_lines(subtext, sub_font, max_text_w)[:2]
 
-        # Render Headline with drop shadow
-        draw.text((88 + 2, start_y + 2), headline, font=head_font, fill=(0, 0, 0, 220))
-        draw.text((88, start_y), headline, font=head_font, fill=(255, 255, 255, 255))
+        head_lh = 62 if len(head_lines) <= 2 else 50
+        sub_lh = 38
+        block_h = len(head_lines) * head_lh + 14 + len(sub_lines) * sub_lh
+        start_y = max(160, height - block_h - 60)
 
-        # Render Subtext / Weather info
-        draw.text((88, start_y + 75), subtext, font=sub_font, fill=(226, 232, 240, 240))
+        draw.rounded_rectangle([60, start_y, 68, start_y + block_h], radius=4, fill=(250, 204, 21, 255))
+
+        cur_y = start_y
+        for line in head_lines:
+            draw.text((90, cur_y + 2), line, font=head_font, fill=(0, 0, 0, 220))
+            draw.text((88, cur_y), line, font=head_font, fill=(255, 255, 255, 255))
+            cur_y += head_lh
+
+        cur_y += 10
+        for line in sub_lines:
+            draw.text((88, cur_y), line, font=sub_font, fill=(226, 232, 240, 245))
+            cur_y += sub_lh
 
         # 6. Save image
         out_path = config.OUTPUT_DIR / output_filename

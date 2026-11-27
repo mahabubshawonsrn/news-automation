@@ -1,8 +1,8 @@
 # AutoNews AI - 100% Free Automated News Pipeline Dependencies
 # Python 3.10+ compatible
 
-# Core Google Gemini API (official SDK for gemini-2.5-flash / gemini-3.8-flash)
-google-genai>=2.4.0
+# Core Google Gemini API (official SDK)
+google-genai>=1.0.0
 pydantic>=2.0.0
 
 # News Ingestion & HTML Scraping

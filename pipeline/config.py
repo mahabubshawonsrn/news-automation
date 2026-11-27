@@ -75,8 +75,8 @@ class PipelineConfig:
     PHOTO_CARD_STYLE: str = os.getenv("PHOTO_CARD_STYLE", "potrica_header")
     PHOTO_CARD_WIDTH: int = 1080
     PHOTO_CARD_HEIGHT: int = 1180
-    FONT_FILE: str = os.getenv("FONT_FILE", "Kalpurush.ttf")
-    FALLBACK_FONT_FILE: str = os.getenv("FALLBACK_FONT_FILE", "SolaimanLipi.ttf")
+    FONT_FILE: str = os.getenv("FONT_FILE", "HindSiliguri-Bold.ttf")
+    FALLBACK_FONT_FILE: str = os.getenv("FALLBACK_FONT_FILE", "NotoSansBengali-Bold.ttf")
     BRAND_NAME: str = os.getenv("BRAND_NAME", "Potrica")
     BRAND_TAGLINE: str = os.getenv("BRAND_TAGLINE", "সত্য ও বস্তুনিষ্ঠ সংবাদ")
     WEBSITE_BASE_URL: str = os.getenv("WEBSITE_BASE_URL", "").rstrip("/")

@@ -107,8 +107,8 @@ ARTICLE BODY:
 {full_text}
 """
 
-        # Active Gemini models: gemini-4-hydrogen, gemini-3.1-flash-lite
-        models_to_try = [config.GEMINI_MODEL, "gemini-4-hydrogen", "gemini-3.1-flash-lite"]
+        # Active Gemini models with graceful fallback for all API key tiers
+        models_to_try = [config.GEMINI_MODEL, "gemini-4-hydrogen", "gemini-3.1-flash-lite", "gemini-2.5-flash"]
         unique_models = list(dict.fromkeys([m for m in models_to_try if m]))
 
         last_error = None

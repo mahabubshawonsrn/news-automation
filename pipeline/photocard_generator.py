@@ -24,8 +24,7 @@ from config import config
 
 logger = logging.getLogger(__name__)
 
-KALPURUSH_URL = "https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSansBengali/NotoSansBengali-Bold.ttf"
-SOLAIMAN_LIPI_URL = "https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSerifBengali/NotoSerifBengali-Bold.ttf"
+from setup_fonts import download_fonts, load_bengali_font, resolve_bengali_font_path
 
 BN_DIGITS = ["০", "১", "২", "৩", "৪", "৫", "৬", "৭", "৮", "৯"]
 BN_MONTHS = [
@@ -60,46 +59,13 @@ class PhotoCardGenerator:
         self.font_path = self._locate_or_download_font(font_name or config.FONT_FILE)
 
     def _locate_or_download_font(self, font_filename: str) -> Optional[Path]:
-        candidate = self.fonts_dir / font_filename
-        if candidate.exists() and candidate.stat().st_size > 10000:
-            return candidate
-
-        system_candidates = [
-            Path("/usr/share/fonts/truetype/fonts-beng-extra/Kalpurush.ttf"),
-            Path("/usr/share/fonts/truetype/lohit-bengali/Lohit-Bengali.ttf"),
-            Path("/usr/share/fonts/truetype/noto/NotoSansBengali-Bold.ttf"),
-            Path("/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf"),
-            Path("/usr/share/fonts/truetype/freefont/FreeSerif.ttf"),
-            Path("/Library/Fonts/Bangla MN.ttc"),
-        ]
-        for p in system_candidates:
-            if p.exists():
-                return p
-
-        target = self.fonts_dir / "Kalpurush.ttf"
-        try:
-            req = urllib.request.Request(KALPURUSH_URL, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=20) as response, open(target, "wb") as out_file:
-                out_file.write(response.read())
-            return target
-        except Exception:
-            try:
-                fallback_target = self.fonts_dir / "SolaimanLipi.ttf"
-                req = urllib.request.Request(SOLAIMAN_LIPI_URL, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=20) as response, open(fallback_target, "wb") as out_file:
-                    out_file.write(response.read())
-                return fallback_target
-            except Exception as e2:
-                logger.error("Could not download Bengali font: %s", e2)
-                return None
+        resolved = resolve_bengali_font_path(font_filename)
+        if resolved:
+            return resolved
+        return download_fonts()
 
     def _get_font(self, size: int) -> ImageFont.FreeTypeFont:
-        if not self.font_path or not self.font_path.exists():
-            return ImageFont.load_default()
-        try:
-            return ImageFont.truetype(str(self.font_path), size=size, layout_engine=ImageFont.Layout.RAQM)
-        except Exception:
-            return ImageFont.truetype(str(self.font_path), size=size)
+        return load_bengali_font(size=size, font_path=self.font_path)
 
     def _get_latin_font(self, size: int) -> ImageFont.FreeTypeFont:
         candidates = [
