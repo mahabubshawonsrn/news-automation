@@ -2,18 +2,31 @@ name: Automated AI News Publishing Pipeline ($0 Budget)
 
 on:
   schedule:
-    # Runs automatically every 30 minutes (24/7/365 with $0 cost on GitHub Actions)
     - cron: '*/30 * * * *'
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Run in DRY_RUN mode (true/false)'
-        required: true
-        default: 'true'
+        description: 'Dry run only (check to preview without posting to Facebook)'
+        type: boolean
+        required: false
+        default: false
       limit:
-        description: 'Max articles to process'
-        required: true
+        description: 'Max news articles to process'
+        type: string
+        required: false
         default: '2'
+      routine_mode:
+        description: 'Daily Routine & Weather mode'
+        type: choice
+        required: false
+        default: 'auto'
+        options:
+          - auto
+          - morning
+          - weather
+          - evening
+          - night
+          - skip
 
 concurrency:
   group: news-pipeline-run
@@ -23,7 +36,7 @@ jobs:
   run-news-pipeline:
     runs-on: ubuntu-latest
     permissions:
-      contents: write # Allows committing the updated SQLite tracking database back
+      contents: write
 
     steps:
       - name: Checkout Code
@@ -31,66 +44,98 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up Python 3.10
+      - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
+          python-version: '3.11'
           cache: 'pip'
+          cache-dependency-path: 'pipeline/requirements.txt'
 
-      - name: Install System Dependencies (FFmpeg & Bengali Unicode Fonts)
+      - name: Install System Dependencies (FFmpeg, HarfBuzz/Raqm & Bengali Fonts)
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             ffmpeg \
+            fontconfig \
+            libraqm0 \
             libraqm-dev \
+            libharfbuzz0b \
+            libfribidi0 \
+            fonts-noto-core \
             fonts-beng \
             fonts-beng-extra \
             fonts-lohit-beng-bengali
+          sudo fc-cache -f
 
       - name: Install Python Packages
         run: |
           python -m pip install --upgrade pip
           pip install -r pipeline/requirements.txt
 
-      - name: Download & Verify Bengali Fonts
+      - name: Download & Verify Bengali Fonts (Hind Siliguri + Noto Sans Bengali)
         run: |
           python pipeline/setup_fonts.py
 
-      - name: Execute News Publishing Pipeline
+      - name: Execute News Publishing Pipeline (Photo Cards + Facebook Reels)
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
-          MAX_ARTICLES_PER_RUN: ${{ github.event.inputs.limit || '2' }}
-          # Distribution credentials (configured in GitHub Repository Secrets)
+          GEMINI_MODEL: ${{ secrets.GEMINI_MODEL || 'gemini-4-hydrogen' }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+          MAX_ARTICLES_PER_RUN: ${{ inputs.limit || '2' }}
+          UPLOAD_FACEBOOK_REELS: 'true'
+          PHOTO_CARD_SIZE: '1080x1180'
+          PHOTO_CARD_STYLE: 'potrica_header'
+          EDGE_TTS_VOICE: 'bn-BD-PradeepNeural'
+          EDGE_TTS_RATE: '+20%'
+          BRAND_NAME: 'Potrica'
+          PAGES_CONFIG_JSON: ${{ secrets.PAGES_CONFIG_JSON }}
+          WEBSITE_BASE_URL: ${{ secrets.WEBSITE_BASE_URL }}
           WORDPRESS_URL: ${{ secrets.WORDPRESS_URL }}
           WORDPRESS_USERNAME: ${{ secrets.WORDPRESS_USERNAME }}
           WORDPRESS_APP_PASSWORD: ${{ secrets.WORDPRESS_APP_PASSWORD }}
-          # Custom Go + Node.js / Vercel / Render Website with Neon DB
           CUSTOM_API_URL: ${{ secrets.CUSTOM_API_URL }}
           CUSTOM_API_SECRET: ${{ secrets.CUSTOM_API_SECRET }}
-          # Facebook Meta Graph API
           FACEBOOK_PAGE_ID: ${{ secrets.FACEBOOK_PAGE_ID }}
           FACEBOOK_ACCESS_TOKEN: ${{ secrets.FACEBOOK_ACCESS_TOKEN }}
-          # YouTube Data API v3 (Automated Headless Shorts Upload)
+          FACEBOOK_PAGE_2_ID: ${{ secrets.FACEBOOK_PAGE_2_ID }}
+          FACEBOOK_ACCESS_TOKEN_2: ${{ secrets.FACEBOOK_ACCESS_TOKEN_2 }}
+          FACEBOOK_PAGE_3_ID: ${{ secrets.FACEBOOK_PAGE_3_ID }}
+          FACEBOOK_ACCESS_TOKEN_3: ${{ secrets.FACEBOOK_ACCESS_TOKEN_3 }}
+          FACEBOOK_PAGE_4_ID: ${{ secrets.FACEBOOK_PAGE_4_ID }}
+          FACEBOOK_ACCESS_TOKEN_4: ${{ secrets.FACEBOOK_ACCESS_TOKEN_4 }}
           YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
           YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
           YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
           YOUTUBE_PRIVACY_STATUS: ${{ secrets.YOUTUBE_PRIVACY_STATUS || 'public' }}
-          BRAND_NAME: 'Potrica'
         run: |
           cd pipeline
-          python run_pipeline.py --limit 2
+          python run_pipeline.py --limit "${{ inputs.limit || '2' }}"
 
-      - name: Execute Automated Daily Routine & Weather Facebook Post
-        if: always()
+      - name: Execute Automated Daily Routine & Weather Facebook Post (BD Time UTC+6)
+        if: always() && (github.event_name != 'workflow_dispatch' || inputs.routine_mode != 'skip')
         env:
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+          PAGES_CONFIG_JSON: ${{ secrets.PAGES_CONFIG_JSON }}
           FACEBOOK_PAGE_ID: ${{ secrets.FACEBOOK_PAGE_ID }}
           FACEBOOK_ACCESS_TOKEN: ${{ secrets.FACEBOOK_ACCESS_TOKEN }}
+          FACEBOOK_PAGE_2_ID: ${{ secrets.FACEBOOK_PAGE_2_ID }}
+          FACEBOOK_ACCESS_TOKEN_2: ${{ secrets.FACEBOOK_ACCESS_TOKEN_2 }}
+          FACEBOOK_PAGE_3_ID: ${{ secrets.FACEBOOK_PAGE_3_ID }}
+          FACEBOOK_ACCESS_TOKEN_3: ${{ secrets.FACEBOOK_ACCESS_TOKEN_3 }}
+          FACEBOOK_PAGE_4_ID: ${{ secrets.FACEBOOK_PAGE_4_ID }}
+          FACEBOOK_ACCESS_TOKEN_4: ${{ secrets.FACEBOOK_ACCESS_TOKEN_4 }}
+          BRAND_NAME: 'Potrica'
+          WEATHER_CITY: 'ঢাকা'
         run: |
           cd pipeline
-          python daily_routine.py --auto --post
+          ROUTINE="${{ inputs.routine_mode || 'auto' }}"
+          if [ "$ROUTINE" = "auto" ]; then
+            python daily_routine.py --auto --post
+          else
+            python daily_routine.py --routine "$ROUTINE" --post --force
+          fi
 
-      - name: Upload Output Artifacts (Photo Cards, MP4 Shorts, Audio)
+      - name: Upload Output Artifacts (Photo Cards, MP4 Reels, Audio)
         uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -103,14 +148,18 @@ jobs:
             pipeline/output/*.json
           retention-days: 7
 
-      - name: Commit & Push SQLite State (Prevent Duplicate Re-Scrapes)
+      - name: Commit & Push SQLite State (Prevent Duplicate Posts)
+        if: always()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add pipeline/data/news_pipeline.db
-          if git diff --staged --quiet; then
-            echo "No new articles tracked in SQLite. Nothing to commit."
-          else
-            git commit -m "chore(db): update news tracking database [skip ci]"
-            git push
+          if [ -f pipeline/data/news_pipeline.db ]; then
+            git add -f pipeline/data/news_pipeline.db
+            if git diff --staged --quiet; then
+              echo "No new articles or routines tracked in SQLite. Nothing to commit."
+            else
+              git commit -m "chore(db): update news tracking database [skip ci]"
+              git pull --rebase origin "${{ github.ref_name }}" || true
+              git push
+            fi
           fi
