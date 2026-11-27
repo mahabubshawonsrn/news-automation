@@ -8,7 +8,7 @@ import logging
 import re
 from dataclasses import dataclass
 from typing import List, Optional
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 import feedparser
 import requests
@@ -17,6 +17,61 @@ from bs4 import BeautifulSoup
 from config import config
 
 logger = logging.getLogger(__name__)
+
+WATERMARK_QUERY_KEYS = {
+    "overlay",
+    "overlay_position",
+    "overlay_width_pct",
+    "overlay_height_pct",
+    "overlay_width",
+    "overlay_height",
+    "overlay_x",
+    "overlay_y",
+    "ogimage",
+    "watermark",
+    "wm",
+    "mark",
+    "mark64",
+    "markalign",
+    "markpad",
+    "markscale",
+    "markw",
+    "markh",
+    "markalpha",
+    "blend",
+    "blend64",
+}
+
+
+def clean_news_image_url(raw_url: Optional[str]) -> Optional[str]:
+    """
+    Removes publisher social-card overlay/watermark query params (e.g., Prothom Alo's
+    `ogImage=true&overlay=...&overlay_position=bottom`) so the CDN returns the clean original photo.
+    """
+    if not raw_url:
+        return None
+    url = raw_url.strip()
+    try:
+        parsed = urlparse(url)
+        if not parsed.query:
+            return url
+        pairs = parse_qsl(parsed.query, keep_blank_values=True)
+        had_og_overlay = any(
+            k.lower() in WATERMARK_QUERY_KEYS or k.lower().startswith("overlay")
+            for k, _ in pairs
+        )
+        if not had_og_overlay:
+            return url
+        cleaned_pairs = [
+            (k, v)
+            for k, v in pairs
+            if k.lower() not in WATERMARK_QUERY_KEYS
+            and not k.lower().startswith("overlay")
+            and k.lower() not in ("ar", "mode")
+        ]
+        return urlunparse(parsed._replace(query=urlencode(cleaned_pairs)))
+    except Exception:
+        return url
 
 
 @dataclass
@@ -82,27 +137,48 @@ class NewsIngestion:
         elif soup.title:
             page_title = soup.title.get_text().strip()
 
-        # 2. Extract High-Resolution Featured Image
+        # 2. Extract Clean High-Resolution Featured Image (Avoid Publisher Watermarked OG Cards)
         featured_image = None
-        # Try OpenGraph / Twitter tags first (usually the highest resolution curated news image)
-        og_image = soup.find("meta", property="og:image") or soup.find("meta", attrs={"name": "twitter:image"})
-        if og_image and og_image.get("content"):
-            featured_image = og_image["content"].strip()
-        else:
-            # Fallback to figure / hero image in article
-            img_candidate = soup.select_one("article figure img, .featured-image img, .story-element-image img, picture img")
-            if img_candidate:
-                featured_image = (
-                    img_candidate.get("src")
-                    or img_candidate.get("data-src")
-                    or img_candidate.get("srcset", "").split(" ")[0]
-                )
 
-        if featured_image:
-            featured_image = urljoin(url, featured_image)
-            # Filter out tiny tracking pixels or icons
-            if any(ext in featured_image.lower() for ext in [".svg", "icon", "logo", "favicon", "1x1"]):
-                featured_image = None
+        def _is_usable_img(candidate: Optional[str]) -> bool:
+            if not candidate:
+                return False
+            low = candidate.lower()
+            if candidate.startswith("data:"):
+                return False
+            if any(ext in low for ext in [".svg", "icon", "logo", "favicon", "1x1", "placeholder", "avatar"]):
+                return False
+            return True
+
+        # 2a. Prefer clean editorial article hero photo (no baked-in social footer)
+        for sel in (
+            "article figure img",
+            ".story-element-image img",
+            ".story-element-image picture img",
+            ".featured-image img",
+            "figure picture img",
+            "article picture img",
+            "article img",
+        ):
+            img_candidate = soup.select_one(sel)
+            if not img_candidate:
+                continue
+            cand = (
+                img_candidate.get("data-src")
+                or img_candidate.get("src")
+                or (img_candidate.get("srcset", "").split(",")[0].strip().split(" ")[0] if img_candidate.get("srcset") else "")
+            )
+            if _is_usable_img(cand):
+                featured_image = clean_news_image_url(urljoin(url, cand))
+                break
+
+        # 2b. Fallback to OpenGraph / Twitter image with all overlay/watermark CDN params stripped
+        if not featured_image:
+            og_image = soup.find("meta", property="og:image") or soup.find("meta", attrs={"name": "twitter:image"})
+            if og_image and og_image.get("content"):
+                cand = urljoin(url, og_image["content"].strip())
+                if _is_usable_img(cand):
+                    featured_image = clean_news_image_url(cand)
 
         # 3. Extract Full Article Body Text
         # Target known Bengali news CMS structures (Prothom Alo, Daily Star, BDNews24, standard WP)
@@ -199,14 +275,20 @@ class NewsIngestion:
                 # Deep scrape the page for complete text and lead picture
                 scraped = self.scrape_article_page(link)
                 full_text = scraped["full_text"] or rss_summary
-                lead_image = scraped["image_url"]
-
-                # If RSS had an enclosure or media thumbnail, fallback to that
-                if not lead_image and "media_content" in entry:
+                # Prefer clean RSS media image if available, otherwise clean scraped hero photo
+                rss_image = None
+                if "media_content" in entry:
                     for media in entry["media_content"]:
                         if media.get("url"):
-                            lead_image = media["url"]
+                            rss_image = clean_news_image_url(media["url"])
                             break
+                if not rss_image and "links" in entry:
+                    for lnk in entry["links"]:
+                        if str(lnk.get("type", "")).startswith("image/") and lnk.get("href"):
+                            rss_image = clean_news_image_url(lnk["href"])
+                            break
+
+                lead_image = clean_news_image_url(scraped["image_url"]) or rss_image
 
                 # Skip articles that have negligible body content
                 if len(full_text.strip()) < 80:

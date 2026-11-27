@@ -118,21 +118,108 @@ class PhotoCardGenerator:
             logger.warning("Could not load custom logo '%s': %s", src[:60], e)
         return None
 
+    @staticmethod
+    def _strip_image_overlay_params(image_url: str) -> str:
+        """Removes publisher overlay/watermark CDN params (e.g., Prothom Alo ogImage/overlay)."""
+        try:
+            from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+            parsed = urlparse(image_url.strip())
+            if not parsed.query:
+                return image_url
+            blocked = {
+                "overlay", "overlay_position", "overlay_width_pct", "overlay_height_pct",
+                "overlay_width", "overlay_height", "overlay_x", "overlay_y",
+                "ogimage", "watermark", "wm", "mark", "mark64", "markalign",
+                "markpad", "markscale", "markw", "markh", "markalpha", "blend", "blend64",
+            }
+            pairs = parse_qsl(parsed.query, keep_blank_values=True)
+            had_overlay = any(k.lower() in blocked or k.lower().startswith("overlay") for k, _ in pairs)
+            if not had_overlay:
+                return image_url
+            cleaned = [
+                (k, v)
+                for k, v in pairs
+                if k.lower() not in blocked
+                and not k.lower().startswith("overlay")
+                and k.lower() not in ("ar", "mode")
+            ]
+            return urlunparse(parsed._replace(query=urlencode(cleaned)))
+        except Exception:
+            return image_url
+
+    @staticmethod
+    def _trim_bottom_publisher_banner(img: Image.Image) -> Image.Image:
+        """
+        Detects and crops baked-in white publisher footer strips (e.g., Prothom Alo's
+        bottom 10-16% white banner with red sun logo) without affecting normal photos.
+        """
+        try:
+            w, h = img.size
+            if w < 200 or h < 200:
+                return img
+            rgb = img.convert("RGB")
+            px = rgb.load()
+            step_x = max(1, w // 120)
+            max_scan = int(h * 0.22)
+            min_banner = max(18, int(h * 0.05))
+
+            def row_white_ratio(y: int) -> float:
+                total = 0
+                white = 0
+                for x in range(0, w, step_x):
+                    r, g, b = px[x, y]
+                    total += 1
+                    if r >= 232 and g >= 232 and b >= 232:
+                        white += 1
+                return white / float(max(1, total))
+
+            # Must start with a bright white footer strip at the very bottom
+            if row_white_ratio(h - 1) < 0.62 or row_white_ratio(h - 4) < 0.62:
+                return img
+
+            banner_rows = 0
+            for offset in range(1, max_scan + 1):
+                y = h - offset
+                if row_white_ratio(y) >= 0.62:
+                    banner_rows = offset
+                else:
+                    # Allow up to 2 thin divider lines inside the banner, then stop
+                    if offset + 3 <= max_scan and row_white_ratio(y - 3) >= 0.72:
+                        banner_rows = offset
+                        continue
+                    break
+
+            if banner_rows < min_banner or banner_rows >= int(h * 0.21):
+                return img
+
+            # Confirm the photograph immediately above the banner is NOT solid white (avoid cropping snowy scenes)
+            above_y = max(0, h - banner_rows - 8)
+            if row_white_ratio(above_y) > 0.75:
+                return img
+
+            crop_h = max(int(h * 0.75), h - banner_rows - 4)
+            logger.info("Trimmed baked-in bottom publisher watermark strip (%d px) from news image.", h - crop_h)
+            return img.crop((0, 0, w, crop_h))
+        except Exception:
+            return img
+
     def _download_image(self, image_url: Optional[str], width: int, height: int) -> Image.Image:
         if image_url:
+            clean_url = self._strip_image_overlay_params(image_url)
             try:
                 if requests:
-                    resp = requests.get(image_url, headers={"User-Agent": config.USER_AGENT}, timeout=12)
+                    resp = requests.get(clean_url, headers={"User-Agent": config.USER_AGENT}, timeout=12)
                     if resp.status_code == 200 and len(resp.content) > 1000:
-                        return Image.open(io.BytesIO(resp.content)).convert("RGBA")
+                        return self._trim_bottom_publisher_banner(Image.open(io.BytesIO(resp.content)).convert("RGBA"))
                 else:
-                    req = urllib.request.Request(image_url, headers={"User-Agent": config.USER_AGENT})
+                    req = urllib.request.Request(clean_url, headers={"User-Agent": config.USER_AGENT})
                     with urllib.request.urlopen(req, timeout=12) as response:
                         content = response.read()
                         if len(content) > 1000:
-                            return Image.open(io.BytesIO(content)).convert("RGBA")
+                            return self._trim_bottom_publisher_banner(Image.open(io.BytesIO(content)).convert("RGBA"))
             except Exception as e:
-                logger.warning("Could not download news image %s (%s). Using fallback canvas.", image_url, e)
+                logger.warning("Could not download news image %s (%s). Using fallback canvas.", clean_url, e)
 
         base = Image.new("RGBA", (width, height), color=(15, 23, 42, 255))
         draw = ImageDraw.Draw(base)
