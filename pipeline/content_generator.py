@@ -120,8 +120,8 @@ ARTICLE BODY:
 {full_text}
 """
 
-        # Standard Gemini models: user config -> gemini-2.5-flash -> gemini-2.5-flash-lite
-        models_to_try = [config.GEMINI_MODEL, "gemini-2.5-flash", "gemini-2.5-flash-lite"]
+        # Standard Gemini models: user config -> gemini-3.8-flash -> gemini-3.8-flash-lite
+        models_to_try = [config.GEMINI_MODEL, "gemini-3.8-flash", "gemini-3.8-flash-lite"]
         unique_models = list(dict.fromkeys([m for m in models_to_try if m]))
 
         last_error = None

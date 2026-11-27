@@ -319,7 +319,7 @@ app.get('/api/pipeline/status', (req, res) => {
     status: 'online',
     pipelineReady: true,
     geminiConfigured: hasGemini,
-    geminiModel: 'gemini-2.5-flash',
+    geminiModel: 'gemini-3.8-flash',
     pythonModules: files.filter(f => f.endsWith('.py') || f.endsWith('.txt') || f.endsWith('.md')),
     defaultVoice: 'bn-BD-PradeepNeural',
     voicesAvailable: [
@@ -2148,7 +2148,7 @@ Return strictly valid JSON with keys: seo_title, seo_meta_description, rewritten
       return res.json(finalizeAiPackage(JSON.parse(content)));
     }
 
-    // --- Provider 4: Google Gemini (gemini-2.5-flash / gemini-2.5-flash-lite) ---
+    // --- Provider 4: Google Gemini (gemini-3.8-flash / gemini-3.8-flash-lite) ---
     const activeGeminiKey = apiKey || process.env.GEMINI_API_KEY;
     if (activeGeminiKey) {
       try {
@@ -2157,7 +2157,7 @@ Return strictly valid JSON with keys: seo_title, seo_meta_description, rewritten
           httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
         });
 
-        const targetModel = model || 'gemini-2.5-flash';
+        const targetModel = model || 'gemini-3.8-flash';
         let geminiResponse: any = await withTimeout(
           client.models.generateContent({
             model: targetModel,
@@ -2338,7 +2338,7 @@ Return ONLY the plain spoken Bengali voiceover script text (no JSON, no markdown
           });
           let gemResp: any = await withAiTimeout(
             client.models.generateContent({
-              model: model || 'gemini-2.5-flash',
+              model: model || 'gemini-3.8-flash',
               contents: userPrompt,
               config: { systemInstruction: summarySystemInstruction },
             }),
@@ -2348,7 +2348,7 @@ Return ONLY the plain spoken Bengali voiceover script text (no JSON, no markdown
           if (!gemResp?.text) {
             gemResp = await withAiTimeout(
               client.models.generateContent({
-                model: 'gemini-2.5-flash-lite',
+                model: 'gemini-3.8-flash-lite',
                 contents: userPrompt,
                 config: { systemInstruction: summarySystemInstruction },
               }),

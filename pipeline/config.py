@@ -57,8 +57,8 @@ class PipelineConfig:
 
     # --- Gemini AI Settings ---
     GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
-    # Default to gemini-2.5-flash (free tier active model)
-    GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+    # Default to gemini-3.8-flash (free tier active model)
+    GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 
     # --- Bengali Voice & Subtitles ($0 Edge-TTS) ---
     # Microsoft Edge Bengali Neural voices:
