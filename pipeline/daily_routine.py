@@ -12,8 +12,10 @@ Daily Routine & Auto-Poster for Facebook Page:
 import json
 import logging
 import math
+import os
+import re
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -22,6 +24,14 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFont
 from config import config
 
 logger = logging.getLogger(__name__)
+
+# Bangladesh Standard Time (Asia/Dhaka = UTC+6) so GitHub Actions (UTC) posts at exact BD hours
+BD_TZ = timezone(timedelta(hours=6))
+
+
+def now_bd() -> datetime:
+    """Returns current datetime in Bangladesh Standard Time (UTC+6)."""
+    return datetime.now(BD_TZ)
 
 # Bengali numeral mapping
 BN_DIGITS = {
@@ -196,8 +206,8 @@ class DailyRoutineManager:
             }
 
     def check_national_day(self, target_date: Optional[datetime] = None) -> Optional[Dict[str, str]]:
-        """Checks if today is a recognized National Day or cultural festival."""
-        now = target_date or datetime.now()
+        """Checks if today (Bangladesh time) is a recognized National Day or cultural festival."""
+        now = target_date or now_bd()
         month_day = now.strftime("%m-%d")
         return NATIONAL_DAYS.get(month_day)
 
@@ -216,7 +226,7 @@ class DailyRoutineManager:
             post_type = "national"
 
         weather = self.fetch_weather_and_sun_times()
-        today = datetime.now()
+        today = now_bd()
         today_date_bn = to_bengali_num(today.strftime("%d-%m-%Y"))
         nat_day = self.check_national_day(today)
 
@@ -344,11 +354,12 @@ class DailyRoutineManager:
         theme: str = "morning",
         output_filename: str = "routine_card.png",
         width: int = 1200,
-        height: int = 630
+        height: int = 630,
+        page_profile: Optional[Dict[str, Any]] = None,
     ) -> Path:
         """
         Creates a scenic photo card for Morning/Sunset/Weather/National Day
-        using Pillow with harmonious gradient backgrounds and unbroken Bengali text.
+        using Pillow with harmonious gradient backgrounds, page branding/logo, and unbroken Bengali text.
         Accepts either a post_data dict or individual keyword/positional arguments.
         """
         if isinstance(headline_or_data, dict):
@@ -437,15 +448,51 @@ class DailyRoutineManager:
             sub_font = head_font
             badge_font = head_font
 
-        # 4. Draw Category / Routine Badge (Top Left)
+        # 4. Draw Category / Routine Badge (Top Left) + Page Branding/Logo (Top Right)
+        brand_name = (page_profile or {}).get("name") or config.BRAND_NAME
+        accent_hex = ((page_profile or {}).get("designConfig") or {}).get("accentColor", "#dc2626")
+        try:
+            hex_clean = accent_hex.lstrip("#")
+            accent_rgb = tuple(int(hex_clean[i:i+2], 16) for i in (0, 2, 4))
+        except Exception:
+            accent_rgb = (220, 38, 38)
+
         badge_bbox = draw.textbbox((0, 0), badge, font=badge_font)
         badge_w = (badge_bbox[2] - badge_bbox[0]) + 32
         badge_h = (badge_bbox[3] - badge_bbox[1]) + 16
-        draw.rounded_rectangle([60, 45, 60 + badge_w, 45 + badge_h], radius=6, fill=(220, 38, 38, 240))
+        draw.rounded_rectangle([60, 45, 60 + badge_w, 45 + badge_h], radius=6, fill=(*accent_rgb, 240))
         draw.text((76, 52), badge, font=badge_font, fill=(255, 255, 255))
 
-        # Brand Mark (Top Right)
-        draw.text((width - 240, 52), config.BRAND_NAME, font=badge_font, fill=(255, 255, 255, 220))
+        # Brand Logo + Name (Top Right)
+        logo_drawn = False
+        logo_url = (page_profile or {}).get("logoUrl", "")
+        if logo_url:
+            try:
+                from photocard_generator import PhotoCardGenerator
+                logo_img = PhotoCardGenerator()._load_logo(logo_url)
+                if logo_img is not None:
+                    logo_size = 54
+                    logo_resized = logo_img.resize((logo_size, logo_size), Image.Resampling.LANCZOS)
+                    name_bbox = draw.textbbox((0, 0), brand_name, font=badge_font)
+                    name_w = name_bbox[2] - name_bbox[0]
+                    rx = width - 60 - name_w
+                    lx = rx - logo_size - 14
+                    draw.rounded_rectangle(
+                        [lx - 4, 40, lx + logo_size + 4, 40 + logo_size + 8],
+                        radius=10,
+                        fill=(255, 255, 255, 235),
+                    )
+                    img.paste(logo_resized, (lx, 44), logo_resized)
+                    draw = ImageDraw.Draw(img)
+                    draw.text((rx, 54), brand_name, font=badge_font, fill=(255, 255, 255, 240))
+                    logo_drawn = True
+            except Exception:
+                pass
+
+        if not logo_drawn:
+            name_bbox = draw.textbbox((0, 0), brand_name, font=badge_font)
+            name_w = name_bbox[2] - name_bbox[0]
+            draw.text((width - 60 - name_w, 52), brand_name, font=badge_font, fill=(255, 255, 255, 235))
 
         # 5. Kicker & Headline (Bottom Left)
         total_h = 130
@@ -475,29 +522,41 @@ if __name__ == "__main__":
         "--routine",
         choices=["morning", "weather", "evening", "night", "national_day", "auto"],
         default="auto",
-        help="Type of routine post (or 'auto' to detect by current hour / national holiday)",
+        help="Type of routine post (or 'auto' to detect by current Bangladesh hour / national holiday)",
     )
-    parser.add_argument("--city", default="ঢাকা", help="City name in Bangladesh (default: ঢাকা)")
+    parser.add_argument(
+        "--auto",
+        action="store_true",
+        help="Shortcut for --routine auto (auto-detects routine by Bangladesh time Asia/Dhaka)",
+    )
+    parser.add_argument("--city", default=config.WEATHER_CITY or "ঢাকা", help="City name in Bangladesh (default: ঢাকা)")
     parser.add_argument("--dry-run", action="store_true", help="Generate card and caption without posting to Facebook")
-    parser.add_argument("--post", action="store_true", help="Post to Facebook Page live via Graph API")
+    parser.add_argument("--post", action="store_true", help="Post to Facebook Page(s) live via Graph API")
     parser.add_argument("--force", action="store_true", help="Post even if this routine was already published today")
 
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
     from db import NewsDatabase
+    from distributor import Distributor
+
     db = NewsDatabase(config.DATABASE_PATH)
+    generator = DailyRoutineManager(
+        lat=config.WEATHER_LAT,
+        lon=config.WEATHER_LON,
+        city_name=args.city,
+    )
 
-    generator = DailyRoutineManager()
+    bd_now = now_bd()
 
-    # Determine routine if auto
-    routine_type = args.routine
+    # Determine routine if --auto or --routine auto
+    routine_type = "auto" if args.auto else args.routine
     if routine_type == "auto":
-        nat = generator.check_national_day()
+        nat = generator.check_national_day(bd_now)
         if nat:
             routine_type = "national_day"
         else:
-            hr = datetime.now().hour
+            hr = bd_now.hour
             if 5 <= hr < 11:
                 routine_type = "morning"
             elif 11 <= hr < 16:
@@ -507,33 +566,64 @@ if __name__ == "__main__":
             else:
                 routine_type = "night"
 
-    today_str = datetime.now().strftime("%Y-%m-%d")
-    if not args.force and db.is_routine_posted(today_str, routine_type):
-        logger.info("Routine '%s' already published for today (%s). Use --force to override.", routine_type, today_str)
-        print(f"ℹ️ Routine '{routine_type}' already posted today ({today_str}). Skipping.")
-        exit(0)
+    today_str = bd_now.strftime("%Y-%m-%d")
+    pages = config.load_news_pages()
+
+    # Resolve effective dry-run: honor explicit --dry-run, DRY_RUN env var, or missing --post
+    env_dry_run = os.getenv("DRY_RUN")
+    if args.dry_run:
+        effective_dry_run = True
+    elif env_dry_run is not None:
+        effective_dry_run = env_dry_run.strip().lower() in ("true", "1", "yes")
+    else:
+        effective_dry_run = not args.post
 
     post_data = generator.generate_routine_content(routine_type, city=args.city)
-    filename = f"daily_{post_data['type']}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
-    card_path = generator.render_routine_card(post_data, output_filename=filename)
+    distributor = Distributor(dry_run=effective_dry_run)
 
     print("\n" + "=" * 60)
-    print(f"✨ AutoNews AI - Daily Routine: {post_data['badge']}")
-    print("=" * 60)
-    print(f"🖼️ Card Path: {card_path}")
-    print(f"📌 Headline:  {post_data['headline']}")
-    print(f"📝 Subtext:   {post_data['subtext']}")
-    print("-" * 60)
-    print("📋 Facebook Caption:")
-    print(post_data['caption'])
+    print(f"✨ Daily Routine ({bd_now.strftime('%Y-%m-%d %H:%M')} BDT): {post_data['badge']} [{routine_type}]")
+    print(f"📰 Target Pages: {len(pages)} | Mode: {'DRY_RUN' if effective_dry_run else 'LIVE'}")
     print("=" * 60)
 
-    if args.post and not args.dry_run:
-        from distributor import Distributor
-        distributor = Distributor()
-        res = distributor.publish_daily_routine(post_data, card_path, dry_run=False)
-        print(f"\n🚀 Facebook Post Result: {res}")
-        if res.get("status") == "success" or res.get("post_id"):
-            db.record_routine_posted(today_str, routine_type, str(res.get("post_id", "fb_ok")))
-    else:
-        print("\n💡 [DRY_RUN] Image and caption ready. No live Facebook call made.")
+    for idx, page in enumerate(pages):
+        page_id_key = page.get("id") or f"page_{idx + 1}"
+        routine_db_key = f"{routine_type}:{page_id_key}"
+
+        already_posted = db.is_routine_posted(today_str, routine_db_key) or (
+            idx == 0 and db.is_routine_posted(today_str, routine_type)
+        )
+        if not args.force and already_posted:
+            logger.info(
+                "Routine '%s' already published today (%s) for page '%s'. Skipping.",
+                routine_type, today_str, page["name"],
+            )
+            print(f"ℹ️ [{page['name']}] Routine '{routine_type}' already posted today ({today_str}). Skipping.")
+            continue
+
+        slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", page_id_key).strip("_") or f"page_{idx + 1}"
+        filename = f"daily_{post_data['type']}_{slug}_{bd_now.strftime('%Y%m%d_%H%M%S')}.png"
+        card_path = generator.render_routine_card(
+            post_data,
+            output_filename=filename,
+            page_profile=page,
+        )
+
+        print(f"\n🖼️ [{page['name']}] Card Path: {card_path}")
+        print(f"📌 Headline:  {post_data['headline']}")
+        print(f"📝 Subtext:   {post_data['subtext']}")
+
+        if args.post and not effective_dry_run:
+            res = distributor.publish_daily_routine(
+                post_data,
+                card_path,
+                dry_run=False,
+                page_id=page.get("fbPageId"),
+                access_token=page.get("fbAccessToken"),
+            )
+            print(f"🚀 [{page['name']}] Facebook Post Result: {res}")
+            if res.get("status") == "success" or res.get("post_id"):
+                db.record_routine_posted(today_str, routine_db_key, str(res.get("post_id", "fb_ok")))
+        else:
+            print(f"💡 [{page['name']}] [DRY_RUN] Image and caption ready. No live Facebook call made.")
+
