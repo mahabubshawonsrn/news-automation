@@ -86,25 +86,12 @@ class ContentGenerator:
 
     def generate_package(self, original_title: str, full_text: str, source_url: str = "") -> NewsContentPackage:
         """
-        Calls Gemini to generate the complete structured publication package.
-        Falls back to an offline simulated news package if GEMINI_API_KEY is not configured.
+        Calls Gemini 2.5 Flash to generate the complete structured publication package.
+        Falls back to gemini-3.8-flash if needed.
         """
         if not self.client:
-            logger.warning("Gemini Client not initialized (no GEMINI_API_KEY). Using offline template package for testing.")
-            first_sentence = full_text.strip().split("।")[0] if "।" in full_text else full_text[:100]
-            first_words = original_title.split()
-            short_headline = " ".join(first_words[:10]) if len(first_words) > 10 else original_title
-
-            return NewsContentPackage(
-                seo_title=original_title,
-                seo_meta_description=f"{first_sentence.strip()}। বিস্তারিত সর্বশেষ সংবাদ ও বিশ্লেষণ।",
-                rewritten_html_body=f"<p>{full_text.strip()}</p>",
-                category="জাতীয়",
-                tags=["বাংলাদেশ", "সংবাদ", "শীর্ষখবর", "আপডেট", "আন্তর্জাতিক"],
-                fb_headline=short_headline,
-                fb_caption=f"📌 {original_title}\n\n{first_sentence.strip()}।\n\nআপনার মতামত জানান কমেন্টে।\n#BanglaNews #BreakingNews #Updates",
-                yt_shorts_title=f"{short_headline[:60]} #Shorts #News",
-                yt_shorts_script=f"{first_sentence.strip()}। সাম্প্রতিক এই ঘটনায় সংশ্লিষ্ট মহলে ব্যাপক আলোচনা সৃষ্টি হয়েছে এবং পরিস্থিতি নিবিড়ভাবে পর্যবেক্ষণ করা হচ্ছে। বিস্তারিত জানতে সাথেই থাকুন।"
+            raise RuntimeError(
+                "Gemini Client is not initialized. Please ensure google-genai is installed and GEMINI_API_KEY is configured."
             )
 
         prompt = f"""
@@ -120,8 +107,8 @@ ARTICLE BODY:
 {full_text}
 """
 
-        # Standard Gemini models: user config -> gemini-3.8-flash -> gemini-3.8-flash-lite
-        models_to_try = [config.GEMINI_MODEL, "gemini-3.8-flash", "gemini-3.8-flash-lite"]
+        # Active Gemini models: gemini-4-hydrogen, gemini-3.1-flash-lite
+        models_to_try = [config.GEMINI_MODEL, "gemini-4-hydrogen", "gemini-3.1-flash-lite"]
         unique_models = list(dict.fromkeys([m for m in models_to_try if m]))
 
         last_error = None

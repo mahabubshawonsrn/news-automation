@@ -12,9 +12,10 @@ import time
 from pathlib import Path
 from typing import Optional
 
+import re
 from config import config
 from db import NewsDatabase, hash_url
-from distributor import Distributor
+from distributor import Distributor, build_clean_facebook_caption
 from ingestion import NewsIngestion, ScrapedArticle
 from content_generator import ContentGenerator, NewsContentPackage
 from photocard_generator import PhotoCardGenerator
@@ -61,13 +62,14 @@ class NewsPipeline:
         self.card_generator = PhotoCardGenerator()
         self.video_generator = VideoGenerator()
         self.distributor = Distributor(dry_run=config.DRY_RUN)
+        self.pages = config.load_news_pages()
 
     async def process_single_article(self, article: ScrapedArticle) -> dict:
-        """Runs the complete publishing pipeline for a single article."""
+        """Runs the complete publishing pipeline for a single article across all configured pages."""
         u_hash = hash_url(article.url)
         logger.info("=" * 60)
         logger.info("START PROCESSING ARTICLE: '%s' [%s]", article.title[:45], u_hash)
-        logger.info("Source: %s | URL: %s", article.source, article.url)
+        logger.info("Configured News Pages: %d (%s)", len(self.pages), ", ".join(p["name"] for p in self.pages))
 
         # 1. Deduplication Check
         if self.db.is_processed(article.url):
@@ -95,21 +97,8 @@ class NewsPipeline:
                 json.dump(package_data, f, ensure_ascii=False, indent=2)
             output_files["manifest_json"] = str(json_manifest_path)
 
-            # 3. Facebook Photo Card Generation (Pillow Bengali Unicode)
-            logger.info("Step 2/5: Rendering Facebook photo card (1200x630 or 1080x1350)...")
-            card_filename = f"{u_hash}_photocard.png"
-            card_path = self.card_generator.generate_card(
-                headline=package.fb_headline,
-                category=package.category,
-                image_url=article.featured_image_url,
-                output_filename=card_filename,
-                aspect_ratio=config.PHOTO_CARD_SIZE,
-                source_label=article.source or config.BRAND_NAME
-            )
-            output_files["photo_card"] = str(card_path)
-
-            # 4. YouTube Shorts Voiceover & Subtitles ($0 Edge-TTS)
-            logger.info("Step 3/5: Synthesizing Bengali voiceover using Microsoft Edge TTS...")
+            # 3. Synthesize Bengali News Summary Voiceover & Subtitles once ($0 Edge-TTS)
+            logger.info("Step 2/5: Synthesizing complete Bengali news summary voiceover using Edge TTS...")
             audio_path = config.OUTPUT_DIR / f"{u_hash}_voiceover.mp3"
             srt_path = config.OUTPUT_DIR / f"{u_hash}_subtitles.srt"
 
@@ -121,45 +110,115 @@ class NewsPipeline:
             output_files["voiceover_audio"] = str(audio_path)
             output_files["subtitles_srt"] = str(srt_path)
 
-            # 5. YouTube Shorts Vertical Video Generation (FFmpeg)
-            logger.info("Step 4/5: Rendering 1080x1920 vertical video via FFmpeg...")
-            video_path = config.OUTPUT_DIR / f"{u_hash}_shorts.mp4"
-            self.video_generator.render_shorts_video(
-                image_url=article.featured_image_url,
-                audio_path=audio_path,
-                srt_path=srt_path,
-                output_video_path=video_path,
-                audio_duration=duration,
-                title_banner=f"{package.category} · {config.BRAND_NAME}"
-            )
-            output_files["shorts_video"] = str(video_path)
+            # 4. Render Branded Photo Card & 9:16 Vertical Reel for Each Configured Page
+            logger.info("Step 3/5: Rendering branded Photo Card(s) & 9:16 Reel video(s) for %d page(s)...", len(self.pages))
+            page_assets = []
+            for idx, page in enumerate(self.pages):
+                slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", page.get("id", f"page_{idx + 1}")).strip("_") or f"page_{idx + 1}"
+                card_filename = f"{u_hash}_photocard.png" if idx == 0 else f"{u_hash}_{slug}_photocard.png"
+                card_path = self.card_generator.generate_card(
+                    headline=package.fb_headline,
+                    category=package.category,
+                    image_url=article.featured_image_url,
+                    output_filename=card_filename,
+                    page_profile=page,
+                )
 
-            # 6. Multi-Platform Distribution Layer
-            logger.info("Step 5/5: Publishing to WordPress, Facebook & YouTube...")
+                video_filename = f"{u_hash}_shorts.mp4" if idx == 0 else f"{u_hash}_{slug}_shorts.mp4"
+                video_path = config.OUTPUT_DIR / video_filename
+                self.video_generator.render_shorts_video(
+                    image_url=article.featured_image_url,
+                    audio_path=audio_path,
+                    srt_path=srt_path,
+                    output_video_path=video_path,
+                    audio_duration=duration,
+                    title_banner=f"{package.category} · {page['name']}",
+                    card_image_path=card_path,
+                )
+
+                if idx == 0:
+                    output_files["photo_card"] = str(card_path)
+                    output_files["shorts_video"] = str(video_path)
+                else:
+                    output_files[f"photo_card_{slug}"] = str(card_path)
+                    output_files[f"shorts_video_{slug}"] = str(video_path)
+
+                page_assets.append((page, card_path, video_path))
+
+            primary_card_path = page_assets[0][1]
+            primary_video_path = page_assets[0][2]
+
+            # 5. WordPress Publishing (if configured)
+            logger.info("Step 4/5: Publishing to Website / WordPress (if configured)...")
             wp_res = self.distributor.publish_to_wordpress(
                 title=package.seo_title,
                 content_html=package.rewritten_html_body,
                 excerpt=package.seo_meta_description,
                 categories=[package.category],
                 tags=package.tags,
-                featured_image_path=card_path
+                featured_image_path=primary_card_path
+            )
+            wp_live_url = (
+                wp_res.get("post_url", "")
+                if wp_res.get("status") == "success" and wp_res.get("post_url")
+                else ""
             )
 
-            fb_res = self.distributor.publish_to_facebook(
-                image_path=card_path,
-                caption=f"{package.fb_caption}\n\nবিস্তারিত পড়ুন: {wp_res.get('post_url', article.url)}"
-            )
+            # 6. Multi-Page Facebook Photo Card + Facebook Reels & YouTube Shorts Distribution
+            logger.info("Step 5/5: Publishing Photo Cards & Reels to %d Facebook Page(s) + YouTube...", len(page_assets))
+            fb_results = []
+            fb_reel_results = []
+            primary_fb_post_id = None
 
-            # Publish vertical video as Facebook Reel
-            fb_reel_res = self.distributor.publish_to_facebook_reel(
-                video_path=video_path,
-                description=f"{package.fb_headline}\n\n{package.yt_shorts_script}\n\n#Reels #FacebookReels #BanglaNews #News\nউৎস: {article.source}"
-            )
+            for idx, (page, card_path, video_path) in enumerate(page_assets):
+                page_name = page["name"]
+                page_website = page.get("websiteBaseUrl") or config.WEBSITE_BASE_URL
+                clean_caption = build_clean_facebook_caption(
+                    base_caption=package.fb_caption,
+                    fallback_title=package.fb_headline,
+                    page_name=page_name,
+                    source_url=article.url,
+                    website_base_url=page_website,
+                    published_own_url=wp_live_url,
+                    is_reel=False,
+                )
+
+                fb_res = self.distributor.publish_to_facebook(
+                    image_path=card_path,
+                    caption=clean_caption,
+                    page_id=page.get("fbPageId"),
+                    access_token=page.get("fbAccessToken"),
+                    source_url=article.url,
+                    website_base_url=page_website,
+                )
+                fb_results.append({"page": page_name, **fb_res})
+                if idx == 0 and fb_res.get("post_id"):
+                    primary_fb_post_id = fb_res.get("post_id")
+
+                if config.UPLOAD_FACEBOOK_REELS:
+                    reel_desc = build_clean_facebook_caption(
+                        base_caption=f"🎬 {package.fb_headline}\n\n{package.fb_caption}",
+                        fallback_title=package.fb_headline,
+                        page_name=page_name,
+                        source_url=article.url,
+                        website_base_url=page_website,
+                        published_own_url=wp_live_url,
+                        is_reel=True,
+                    )
+                    reel_res = self.distributor.publish_to_facebook_reel(
+                        video_path=video_path,
+                        description=reel_desc,
+                        page_id=page.get("fbPageId"),
+                        access_token=page.get("fbAccessToken"),
+                        source_url=article.url,
+                        website_base_url=page_website,
+                    )
+                    fb_reel_results.append({"page": page_name, **reel_res})
 
             yt_res = self.distributor.publish_to_youtube(
-                video_path=video_path,
+                video_path=primary_video_path,
                 title=package.yt_shorts_title,
-                description=f"{package.yt_shorts_script}\n\n#Shorts #BanglaNews #News\nউৎস: {article.source}",
+                description=f"{package.yt_shorts_script}\n\n#Shorts #BanglaNews #News",
                 tags=package.tags
             )
 
@@ -170,7 +229,7 @@ class NewsPipeline:
                 rewritten_title=package.seo_title,
                 status=final_status,
                 wp_post_id=wp_res.get("post_id"),
-                fb_post_id=fb_res.get("post_id"),
+                fb_post_id=primary_fb_post_id,
                 yt_video_id=yt_res.get("video_id"),
                 output_files=output_files
             )
@@ -182,7 +241,8 @@ class NewsPipeline:
                 "title": package.seo_title,
                 "output_files": output_files,
                 "wordpress": wp_res,
-                "facebook": fb_res,
+                "facebook": fb_results,
+                "facebook_reels": fb_reel_results,
                 "youtube": yt_res
             }
 

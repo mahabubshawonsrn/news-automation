@@ -15,6 +15,7 @@ import {
   Sparkles,
   CheckCircle2,
   Edit3,
+  Download,
 } from 'lucide-react';
 import {
   NewsPageProfile,
@@ -168,6 +169,41 @@ export const NewsPageManagerModal: React.FC<NewsPageManagerModalProps> = ({
     setEditingPage(finalPage);
     setSavedToast(`"${finalPage.name}" সংরক্ষিত ও সক্রিয় হয়েছে!`);
     setTimeout(() => setSavedToast(null), 2500);
+  };
+
+  const handleExportWorkflowConfig = () => {
+    const exported = pages.map((page, idx) => {
+      const normalizedLogo =
+        page.logoUrl && page.logoUrl.startsWith('/assets/')
+          ? `public${page.logoUrl}`
+          : page.logoUrl || 'public/assets/aistudio/image_77ccc39f.png';
+
+      return {
+        id: page.id,
+        name: page.name,
+        tagline: page.tagline,
+        websiteLabel: page.websiteLabel,
+        logoUrl: normalizedLogo,
+        defaultFrameStyle: page.defaultFrameStyle,
+        designConfig: page.designConfig,
+        websiteBaseUrl: page.websiteBaseUrl || '',
+        fbPageIdEnv: idx === 0 ? 'FACEBOOK_PAGE_ID' : `FACEBOOK_PAGE_${idx + 1}_ID`,
+        fbAccessTokenEnv: idx === 0 ? 'FACEBOOK_ACCESS_TOKEN' : `FACEBOOK_ACCESS_TOKEN_${idx + 1}`,
+      };
+    });
+
+    const blob = new Blob([JSON.stringify(exported, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'pages_config.json';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+
+    setSavedToast('pages_config.json ডাউনলোড হয়েছে! এটি pipeline/ ফোল্ডারে রাখুন (টোকেন নিরাপদে বাদ দেওয়া হয়েছে)।');
+    setTimeout(() => setSavedToast(null), 4500);
   };
 
   return (
@@ -324,6 +360,21 @@ export const NewsPageManagerModal: React.FC<NewsPageManagerModalProps> = ({
                   </div>
                 );
               })}
+            </div>
+
+            {/* GitHub Actions Multi-Page Config Export */}
+            <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-1.5">
+              <button
+                type="button"
+                onClick={handleExportWorkflowConfig}
+                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold text-slate-800 dark:text-slate-100 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:border-indigo-500 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors shadow-xs cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>GitHub Workflow Export (pages_config.json)</span>
+              </button>
+              <p className="text-[10px] leading-relaxed text-slate-500 dark:text-slate-400">
+                ডাউনলোড করে GitHub রেপোর <code className="font-mono text-slate-700 dark:text-slate-300">pipeline/pages_config.json</code> এ রাখুন — সব পেজের ডিজাইন ও লোগো অটো-পাইপলাইনে কাজ করবে (টোকেন GitHub Secrets থেকে নেওয়া হবে)।
+              </p>
             </div>
           </div>
 

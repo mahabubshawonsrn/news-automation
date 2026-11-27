@@ -7,15 +7,138 @@ import base64
 import json
 import logging
 import mimetypes
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 import requests
 
 from config import config
 
 logger = logging.getLogger(__name__)
+
+THIRD_PARTY_NEWS_DOMAINS = (
+    "prothomalo.com",
+    "thedailystar.net",
+    "dailystar.net",
+    "bdnews24.com",
+    "jugantor.com",
+    "ittefaq.com.bd",
+    "samakal.com",
+    "kalerkantho.com",
+    "dhakatribune.com",
+    "tbsnews.net",
+    "banglatribune.com",
+    "jagonews24.com",
+    "bbc.com",
+    "bbc.co.uk",
+    "mzamin.com",
+    "bd-pratidin.com",
+    "dailyjanakantha.com",
+    "manabzamin.com",
+    "somoynews.tv",
+    "jamuna.tv",
+    "channel24bd.tv",
+    "independent24.com",
+)
+
+
+def _extract_host(raw_url: str) -> str:
+    if not raw_url:
+        return ""
+    try:
+        return (urlparse(raw_url).hostname or "").lower().lstrip("www.")
+    except Exception:
+        return ""
+
+
+def sanitize_facebook_caption(
+    raw_caption: str,
+    source_url: str = "",
+    website_base_url: str = "",
+) -> str:
+    """Strips third-party newspaper URLs (e.g., prothomalo.com) while preserving user's own website URL."""
+    if not raw_caption:
+        return ""
+    own_host = _extract_host(website_base_url)
+    source_host = _extract_host(source_url)
+    exact_source = (source_url or "").strip()
+
+    def is_blocked(url_str: str) -> bool:
+        cleaned = url_str.rstrip(".,);:]")
+        if exact_source and cleaned == exact_source:
+            return True
+        host = _extract_host(cleaned)
+        if not host:
+            return False
+        if own_host and (host == own_host or host.endswith(f".{own_host}")):
+            return False
+        if source_host and (host == source_host or host.endswith(f".{source_host}")):
+            return True
+        return any(host == d or host.endswith(f".{d}") for d in THIRD_PARTY_NEWS_DOMAINS)
+
+    kept_lines: List[str] = []
+    for line in raw_caption.splitlines():
+        urls = re.findall(r"https?://[^\s]+", line, flags=re.IGNORECASE)
+        if any(is_blocked(u) for u in urls):
+            stripped = line
+            for u in urls:
+                if is_blocked(u):
+                    stripped = stripped.replace(u, "")
+            rem = re.sub(r"[📌🔗👉📰➡️•\-–—]+", "", stripped)
+            rem = re.sub(
+                r"(বিস্তারিত\s*(পড়ুন|পড়তে\s*ভিজিট\s*করুন|জানুন|সংবাদ)?|মূল\s*সংবাদ|সূত্র|Read\s*more|Source)\s*[:：]?\s*",
+                "",
+                rem,
+                flags=re.IGNORECASE,
+            ).strip()
+            if len(rem) > 8:
+                kept_lines.append(re.sub(r"\s{2,}", " ", stripped).strip())
+            continue
+        kept_lines.append(line)
+
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(kept_lines)).strip()
+
+
+def build_clean_facebook_caption(
+    base_caption: str,
+    fallback_title: str,
+    page_name: str,
+    source_url: str = "",
+    website_base_url: str = "",
+    published_own_url: str = "",
+    is_reel: bool = False,
+) -> str:
+    """Builds a clean Facebook Post or Reel caption with zero original source links."""
+    cleaned = sanitize_facebook_caption(base_caption or fallback_title, source_url, website_base_url)
+    own_link = ""
+    if published_own_url and _extract_host(published_own_url) not in THIRD_PARTY_NEWS_DOMAINS:
+        own_link = published_own_url.strip()
+    elif website_base_url:
+        own_link = website_base_url.strip().rstrip("/")
+
+    own_host = _extract_host(own_link)
+    already_has_own = bool(own_host and own_host in cleaned.lower())
+    already_has_cta = ("লাইক ও ফলো" in cleaned) or ("পেজ ফলো" in cleaned)
+
+    if already_has_own or already_has_cta:
+        return cleaned
+
+    tag_slug = re.sub(r"\s+", "", page_name or "Potrica")
+    if own_link:
+        cta = f"📌 বিস্তারিত: {own_link}" if is_reel else f"📌 বিস্তারিত পড়ুন: {own_link}"
+    else:
+        cta = (
+            f"📌 নিয়মিত সংবাদ পেতে {page_name} পেজ ফলো করুন।\n#{tag_slug} #BanglaNews #FacebookReels #Bangladesh"
+            if is_reel
+            else f"📌 নিয়মিত সত্য ও বস্তুনিষ্ঠ খবরের সাথে থাকতে {page_name} পেজে লাইক ও ফলো দিন।"
+        )
+
+    has_tags = bool(re.search(r"#[\w\u0980-\u09FF]+", cleaned))
+    extra_tags = f"\n\n#{tag_slug} #BanglaNews #BreakingNews #Bangladesh" if (not has_tags and "#" not in cta) else ""
+    return f"{cleaned}\n\n{cta}{extra_tags}".strip()
 
 # Try importing Google API client for YouTube
 try:
@@ -116,32 +239,44 @@ class Distributor:
             logger.error("Network error posting to WordPress: %s", e)
             return {"status": "error", "error": str(e)}
 
-    def publish_to_facebook(self, image_path: Path, caption: str) -> Dict[str, Any]:
+    def publish_to_facebook(
+        self,
+        image_path: Path,
+        caption: str,
+        page_id: Optional[str] = None,
+        access_token: Optional[str] = None,
+        source_url: str = "",
+        website_base_url: str = "",
+    ) -> Dict[str, Any]:
         """
         Publishes the generated Bengali Photo Card to Facebook Page via Meta Graph API.
-        Endpoint: POST https://graph.facebook.com/v20.0/{PAGE_ID}/photos
+        Supports multi-page credentials and strips third-party source links automatically.
         """
+        target_page_id = (page_id or config.FB_PAGE_ID or "").strip()
+        target_token = (access_token or config.FB_ACCESS_TOKEN or "").strip()
+        clean_caption = sanitize_facebook_caption(caption, source_url=source_url, website_base_url=website_base_url) or caption
+
         if self.dry_run:
-            logger.info("[DRY_RUN] Simulating Facebook photo post:")
+            logger.info("[DRY_RUN] Simulating Facebook photo post (page=%s):", target_page_id or "default")
             logger.info("  Image: %s", image_path.name if image_path else "None")
-            logger.info("  Caption: %s...", caption[:80].replace("\n", " "))
+            logger.info("  Caption: %s...", clean_caption[:80].replace("\n", " "))
             return {
                 "status": "dry_run_success",
                 "post_id": "fb_dry_run_987654321",
-                "post_url": "https://facebook.com/AutoNewsBangla/posts/dry_run_demo",
+                "post_url": "https://facebook.com/Potrica/posts/dry_run_demo",
             }
 
-        if not (config.FB_PAGE_ID and config.FB_ACCESS_TOKEN):
+        if not (target_page_id and target_token):
             logger.warning("Facebook credentials not configured. Skipping Facebook publishing.")
             return {"status": "skipped", "reason": "Missing Facebook Page ID or Access Token"}
 
         if not (image_path and image_path.exists()):
             return {"status": "failed", "reason": f"Photo card not found at {image_path}"}
 
-        url = f"https://graph.facebook.com/v20.0/{config.FB_PAGE_ID}/photos"
+        url = f"https://graph.facebook.com/v20.0/{target_page_id}/photos"
         data = {
-            "caption": caption,
-            "access_token": config.FB_ACCESS_TOKEN,
+            "caption": clean_caption,
+            "access_token": target_token,
         }
 
         try:
@@ -152,7 +287,7 @@ class Distributor:
             result = resp.json()
             if resp.status_code == 200 and "id" in result:
                 post_id = result["id"]
-                fb_url = f"https://www.facebook.com/{config.FB_PAGE_ID}/posts/{result.get('post_id', post_id)}"
+                fb_url = f"https://www.facebook.com/{target_page_id}/posts/{result.get('post_id', post_id)}"
                 logger.info("Successfully published photo to Facebook! Post ID: %s", post_id)
                 return {"status": "success", "post_id": post_id, "post_url": fb_url}
             else:
@@ -162,98 +297,96 @@ class Distributor:
             logger.error("Exception publishing to Facebook: %s", e)
             return {"status": "error", "error": str(e)}
 
-    def publish_to_facebook_reel(self, video_path: Path, description: str) -> Dict[str, Any]:
+    def publish_to_facebook_reel(
+        self,
+        video_path: Path,
+        description: str,
+        page_id: Optional[str] = None,
+        access_token: Optional[str] = None,
+        source_url: str = "",
+        website_base_url: str = "",
+    ) -> Dict[str, Any]:
         """
-        Publishes the vertical MP4 video as a Facebook Reel using the Meta Video Reels Publishing API.
-        Workflow:
-        1. Initialize Reel upload session (POST /{PAGE_ID}/video_reels with upload_phase=start)
-        2. Upload binary MP4 bytes to upload_url (rupload.facebook.com)
-        3. Finish & Publish the Reel (POST /{PAGE_ID}/video_reels with upload_phase=finish)
+        Uploads & publishes a 9:16 vertical MP4 Reel to a Facebook Page via Meta Graph API v20.0
+        using the official 3-phase /video_reels flow (start -> rupload binary -> finish PUBLISHED).
         """
+        target_page_id = (page_id or config.FB_PAGE_ID or "").strip()
+        target_token = (access_token or config.FB_ACCESS_TOKEN or "").strip()
+        clean_desc = (
+            sanitize_facebook_caption(description, source_url=source_url, website_base_url=website_base_url)
+            or description
+        )[:2200]
+
         if self.dry_run:
-            logger.info("[DRY_RUN] Simulating Facebook Reel upload:")
-            logger.info("  Video: %s", video_path.name if video_path else "None")
-            logger.info("  Description: %s...", description[:80].replace("\n", " "))
+            logger.info("[DRY_RUN] Simulating Facebook Reel upload (page=%s): %s", target_page_id or "default", video_path.name if video_path else "None")
             return {
                 "status": "dry_run_success",
-                "video_id": "fb_reel_dry_run_123456789",
-                "video_url": "https://facebook.com/reel/dry_run_demo",
+                "video_id": "fb_reel_dry_run_123",
+                "reel_url": "https://www.facebook.com/reel/dry_run_demo",
             }
 
-        if not (config.FB_PAGE_ID and config.FB_ACCESS_TOKEN):
+        if not (target_page_id and target_token):
             logger.warning("Facebook credentials not configured. Skipping Facebook Reel publishing.")
             return {"status": "skipped", "reason": "Missing Facebook Page ID or Access Token"}
 
         if not (video_path and video_path.exists()):
-            return {"status": "failed", "reason": f"Video file not found at {video_path}"}
+            return {"status": "failed", "reason": f"Reel video not found at {video_path}"}
 
-        page_id = config.FB_PAGE_ID
-        access_token = config.FB_ACCESS_TOKEN
-
+        init_url = f"https://graph.facebook.com/v20.0/{target_page_id}/video_reels"
         try:
-            # Phase 1: Initialize session
-            init_url = f"https://graph.facebook.com/v20.0/{page_id}/video_reels"
-            init_payload = {
-                "upload_phase": "start",
-                "access_token": access_token
-            }
-            init_res = requests.post(init_url, data=init_payload, timeout=20)
-            init_data = init_res.json()
+            # Phase 1: Start session
+            init_resp = requests.post(
+                init_url,
+                data={"upload_phase": "start", "access_token": target_token},
+                timeout=30,
+            )
+            init_data = init_resp.json()
+            video_id = init_data.get("video_id")
+            if init_resp.status_code != 200 or not video_id:
+                logger.error("Facebook Reels start phase failed: %s", init_data)
+                return {"status": "failed", "error": init_data}
 
-            if not init_data.get("video_id"):
-                logger.error("Meta Reel session initialization failed: %s", init_data)
-                # Fallback to direct video upload
-                fallback_url = f"https://graph.facebook.com/v20.0/{page_id}/videos"
-                with open(video_path, "rb") as vid_file:
-                    fallback_res = requests.post(
-                        fallback_url,
-                        data={"description": description, "access_token": access_token},
-                        files={"source": vid_file},
-                        timeout=120
-                    )
-                fallback_data = fallback_res.json()
-                if "id" in fallback_data:
-                    vid_id = fallback_data["id"]
-                    return {"status": "success", "video_id": vid_id, "video_url": f"https://www.facebook.com/reel/{vid_id}"}
-                return {"status": "failed", "error": fallback_data}
-
-            video_id = init_data["video_id"]
             upload_url = init_data.get("upload_url") or f"https://rupload.facebook.com/video-upload/v20.0/{video_id}"
             video_bytes = video_path.read_bytes()
 
-            # Phase 2: Binary chunk upload
-            upload_headers = {
-                "Authorization": f"OAuth {access_token}",
-                "offset": "0",
-                "file_size": str(len(video_bytes)),
-                "Content-Type": "application/octet-stream",
-            }
-            upload_res = requests.post(upload_url, headers=upload_headers, data=video_bytes, timeout=120)
-            if upload_res.status_code not in (200, 201):
-                logger.error("Meta rupload failed (HTTP %d): %s", upload_res.status_code, upload_res.text)
-                return {"status": "failed", "error": f"Upload binary failed: {upload_res.text}"}
+            # Phase 2: Binary upload
+            up_resp = requests.post(
+                upload_url,
+                headers={
+                    "Authorization": f"OAuth {target_token}",
+                    "offset": "0",
+                    "file_size": str(len(video_bytes)),
+                    "Content-Type": "application/octet-stream",
+                },
+                data=video_bytes,
+                timeout=120,
+            )
+            if up_resp.status_code not in (200, 201):
+                logger.error("Facebook Reels binary upload failed (HTTP %d): %s", up_resp.status_code, up_resp.text[:200])
+                return {"status": "failed", "error": up_resp.text[:200]}
 
-            # Phase 3: Finish & publish
-            finish_payload = {
-                "upload_phase": "finish",
-                "access_token": access_token,
-                "video_id": video_id,
-                "video_state": "PUBLISHED",
-                "description": description,
-            }
-            finish_res = requests.post(init_url, data=finish_payload, timeout=20)
-            finish_data = finish_res.json()
-
-            if finish_data.get("success") is True or "id" in finish_data or finish_res.status_code == 200:
+            # Phase 3: Finish & Publish
+            fin_resp = requests.post(
+                init_url,
+                data={
+                    "access_token": target_token,
+                    "video_id": video_id,
+                    "upload_phase": "finish",
+                    "video_state": "PUBLISHED",
+                    "description": clean_desc,
+                },
+                timeout=60,
+            )
+            fin_data = fin_resp.json()
+            if fin_resp.status_code == 200 and not fin_data.get("error"):
                 reel_url = f"https://www.facebook.com/reel/{video_id}"
-                logger.info("Successfully published Reel to Facebook! Video ID: %s, URL: %s", video_id, reel_url)
-                return {"status": "success", "video_id": video_id, "video_url": reel_url}
-            else:
-                logger.error("Meta finish phase failed: %s", finish_data)
-                return {"status": "failed", "error": finish_data}
+                logger.info("Successfully published Facebook Reel! Video ID: %s (%s)", video_id, reel_url)
+                return {"status": "success", "video_id": video_id, "reel_url": reel_url}
 
+            logger.error("Facebook Reels finish phase failed: %s", fin_data)
+            return {"status": "failed", "error": fin_data}
         except Exception as e:
-            logger.error("Exception publishing Reel to Facebook: %s", e)
+            logger.error("Exception publishing Facebook Reel: %s", e)
             return {"status": "error", "error": str(e)}
 
     def publish_to_youtube(
@@ -422,29 +555,53 @@ class Distributor:
             logger.error("Exception sending to custom API: %s", e)
             return {"status": "error", "error": str(e)}
 
-    def publish_daily_routine(self, post_type: str = "morning") -> Dict[str, Any]:
+    def publish_daily_routine(
+        self,
+        post_type_or_data: Any = "morning",
+        card_path: Optional[Path] = None,
+        dry_run: Optional[bool] = None,
+        page_id: Optional[str] = None,
+        access_token: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
-        Generates routine content (morning/sunset/weather/national day) + scenic card
-        and publishes it automatically to Facebook Page.
+        Publishes a daily routine card (morning/weather/evening/night/national) to Facebook.
+        Accepts either a post_type string OR a pre-generated (post_data dict, card_path).
         """
-        from daily_routine import DailyRoutineManager
-        routine = DailyRoutineManager(lat=config.WEATHER_LAT, lon=config.WEATHER_LON, city_name=config.WEATHER_CITY)
-        content = routine.generate_routine_content(post_type=post_type)
+        orig_dry_run = self.dry_run
+        if dry_run is not None:
+            self.dry_run = dry_run
 
-        card_filename = f"routine_{post_type}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
-        card_path = routine.render_routine_card(
-            headline=content["headline"],
-            badge=content["badge"],
-            subtext=content["subtext"],
-            theme=content["theme"],
-            output_filename=card_filename
-        )
+        try:
+            if isinstance(post_type_or_data, dict):
+                content = post_type_or_data
+                post_type = content.get("type", "morning")
+                final_card_path = card_path
+                if not final_card_path:
+                    from daily_routine import DailyRoutineManager
+                    routine = DailyRoutineManager(lat=config.WEATHER_LAT, lon=config.WEATHER_LON, city_name=config.WEATHER_CITY)
+                    card_filename = f"routine_{post_type}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+                    final_card_path = routine.render_routine_card(content, output_filename=card_filename)
+            else:
+                post_type = str(post_type_or_data or "morning")
+                from daily_routine import DailyRoutineManager
+                routine = DailyRoutineManager(lat=config.WEATHER_LAT, lon=config.WEATHER_LON, city_name=config.WEATHER_CITY)
+                content = routine.generate_routine_content(post_type=post_type)
+                card_filename = f"routine_{post_type}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+                final_card_path = routine.render_routine_card(content, output_filename=card_filename)
 
-        fb_result = self.publish_to_facebook(image_path=card_path, caption=content["caption"])
-        return {
-            "status": "success",
-            "type": post_type,
-            "card_path": str(card_path),
-            "content": content,
-            "facebook": fb_result,
-        }
+            fb_result = self.publish_to_facebook(
+                image_path=final_card_path,
+                caption=content["caption"],
+                page_id=page_id,
+                access_token=access_token,
+            )
+            return {
+                "status": fb_result.get("status", "success"),
+                "post_id": fb_result.get("post_id"),
+                "post_url": fb_result.get("post_url"),
+                "type": post_type,
+                "card_path": str(final_card_path),
+                "facebook": fb_result,
+            }
+        finally:
+            self.dry_run = orig_dry_run

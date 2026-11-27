@@ -7,10 +7,9 @@ import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
 import child_process from 'child_process';
 import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
-import ffmpegInstaller from '@ffmpeg-installer/ffmpeg';
-import ffprobeInstaller from '@ffprobe-installer/ffprobe';
 import dns from 'dns/promises';
 import net from 'net';
+import zlib from 'zlib';
 
 dotenv.config();
 
@@ -275,18 +274,105 @@ function buildBengaliNewsSummaryScript(title: string, bodyText: string): string 
   return joined.trim() || 'তাজা সংবাদের সর্বশেষ আপডেট জানতে আমাদের সাথেই থাকুন।';
 }
 
-function resolveBundledBinary(bundledPath: string | undefined, fallbackName: string): string {
-  if (bundledPath && fs.existsSync(bundledPath)) {
-    try {
-      fs.chmodSync(bundledPath, 0o755);
-    } catch {}
-    return bundledPath;
+// --- Zero-Bloat FFmpeg Resolver (Instant system ffmpeg in dev + On-Demand Cloud Run static binary) ---
+const CACHED_FFMPEG_PATH = '/tmp/potrica_ffmpeg_bin';
+let cachedFfmpegResolved: string | null = null;
+let ffmpegDownloadPromise: Promise<string> | null = null;
+
+function canRunBinary(binPath: string): boolean {
+  try {
+    child_process.execFileSync(binPath, ['-version'], { stdio: 'ignore', timeout: 3000 });
+    return true;
+  } catch {
+    return false;
   }
-  return fallbackName;
 }
 
-const FFMPEG_BIN = resolveBundledBinary(ffmpegInstaller?.path, 'ffmpeg');
-const FFPROBE_BIN = resolveBundledBinary(ffprobeInstaller?.path, 'ffprobe');
+function extractFileFromTgz(tgzBuffer: Buffer, targetSuffix: string): Buffer | null {
+  const tar = zlib.gunzipSync(tgzBuffer);
+  let offset = 0;
+  while (offset + 512 <= tar.length) {
+    const header = tar.subarray(offset, offset + 512);
+    // Two zero blocks signal end of archive
+    if (header.every((b) => b === 0)) break;
+    const rawName = header.subarray(0, 100).toString('utf8').replace(/\0.*$/, '');
+    const rawPrefix = header.subarray(345, 500).toString('utf8').replace(/\0.*$/, '');
+    const fullName = rawPrefix ? `${rawPrefix}/${rawName}` : rawName;
+    const sizeOctal = header.subarray(124, 136).toString('ascii').replace(/\0.*$/, '').trim();
+    const fileSize = parseInt(sizeOctal || '0', 8) || 0;
+    const dataStart = offset + 512;
+    const dataEnd = dataStart + fileSize;
+    if (fullName.endsWith(targetSuffix) && fileSize > 1_000_000 && dataEnd <= tar.length) {
+      return Buffer.from(tar.subarray(dataStart, dataEnd));
+    }
+    offset = dataStart + Math.ceil(fileSize / 512) * 512;
+  }
+  return null;
+}
+
+async function ensureFfmpegBinary(): Promise<string> {
+  if (cachedFfmpegResolved && canRunBinary(cachedFfmpegResolved)) {
+    return cachedFfmpegResolved;
+  }
+
+  // 1. Check standard system ffmpeg first (instant 0ms in AI Studio Preview & Linux containers with ffmpeg)
+  for (const candidate of ['/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg', 'ffmpeg', CACHED_FFMPEG_PATH]) {
+    if (canRunBinary(candidate)) {
+      cachedFfmpegResolved = candidate;
+      return candidate;
+    }
+  }
+
+  // 2. Cloud Run fallback: lazily download static Linux x64 ffmpeg binary once and cache in /tmp
+  if (!ffmpegDownloadPromise) {
+    ffmpegDownloadPromise = (async () => {
+      const archPkg =
+        process.arch === 'arm64'
+          ? { name: 'linux-arm64', version: '4.1.4' }
+          : { name: 'linux-x64', version: '4.1.0' };
+      const tarballUrl = `https://registry.npmjs.org/@ffmpeg-installer/${archPkg.name}/-/${archPkg.name}-${archPkg.version}.tgz`;
+      console.log(`[FFmpeg] System ffmpeg not found; fetching static binary from ${tarballUrl}...`);
+      const resp = await fetch(tarballUrl, { signal: AbortSignal.timeout(45000) });
+      if (!resp.ok) {
+        throw new Error(`Failed to download static ffmpeg binary (HTTP ${resp.status})`);
+      }
+      const tgzBuf = Buffer.from(await resp.arrayBuffer());
+      const binBuf = extractFileFromTgz(tgzBuf, '/ffmpeg');
+      if (!binBuf) {
+        throw new Error('Downloaded archive did not contain ffmpeg binary');
+      }
+      const tmpDownloadPath = `${CACHED_FFMPEG_PATH}.${process.pid}.tmp`;
+      fs.writeFileSync(tmpDownloadPath, binBuf, { mode: 0o755 });
+      fs.renameSync(tmpDownloadPath, CACHED_FFMPEG_PATH);
+      fs.chmodSync(CACHED_FFMPEG_PATH, 0o755);
+      cachedFfmpegResolved = CACHED_FFMPEG_PATH;
+      console.log(`[FFmpeg] Static ffmpeg cached at ${CACHED_FFMPEG_PATH} (${(binBuf.length / 1048576).toFixed(1)} MB)`);
+      return CACHED_FFMPEG_PATH;
+    })().finally(() => {
+      ffmpegDownloadPromise = null;
+    });
+  }
+
+  return ffmpegDownloadPromise;
+}
+
+// Probe audio duration using ffmpeg -i (eliminates any separate ffprobe dependency)
+function probeAudioDurationSec(ffmpegBin: string, audioPath: string, fallbackSec: number = 8.0): number {
+  try {
+    const res = child_process.spawnSync(ffmpegBin, ['-i', audioPath], { encoding: 'utf8', timeout: 5000 });
+    const output = `${res.stderr || ''}\n${res.stdout || ''}`;
+    const m = output.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+    if (m) {
+      const secs = parseInt(m[1], 10) * 3600 + parseInt(m[2], 10) * 60 + parseFloat(m[3]);
+      if (!Number.isNaN(secs) && secs > 0.2) {
+        return secs;
+      }
+    }
+  } catch (e) {
+    console.warn('Could not probe audio duration via ffmpeg:', e);
+  }
+  return fallbackSec;
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -319,7 +405,7 @@ app.get('/api/pipeline/status', (req, res) => {
     status: 'online',
     pipelineReady: true,
     geminiConfigured: hasGemini,
-    geminiModel: 'gemini-3.8-flash',
+    geminiModel: 'gemini-2.5-flash',
     pythonModules: files.filter(f => f.endsWith('.py') || f.endsWith('.txt') || f.endsWith('.md')),
     defaultVoice: 'bn-BD-PradeepNeural',
     voicesAvailable: [
@@ -1559,6 +1645,7 @@ async function renderVerticalMp4ToTmp(params: {
     referenceTranscript,
   } = params;
 
+  const ffmpegBin = await ensureFfmpegBinary();
   const parsedSpeed = Math.max(0.7, Math.min(2.0, Number(speed) || 1.2));
   const cleanScript = stripGreeting(scriptText || title || 'পত্রিকা তাজা খবর');
   const uid = 'short_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
@@ -1596,7 +1683,7 @@ async function renderVerticalMp4ToTmp(params: {
       speedAppliedNatively = fallbackSynth.speedAppliedNatively;
     } catch {
       const estDuration = Math.max(6, Math.min(60, cleanScript.split(/\s+/).length / 2.5));
-      child_process.execFileSync(FFMPEG_BIN, [
+      child_process.execFileSync(ffmpegBin, [
         '-y',
         '-f',
         'lavfi',
@@ -1619,7 +1706,7 @@ async function renderVerticalMp4ToTmp(params: {
   try {
     if (!speedAppliedNatively && Math.abs(parsedSpeed - 1.0) > 0.02) {
       const atempo = Math.max(0.5, Math.min(2.0, parsedSpeed));
-      child_process.execFileSync(FFMPEG_BIN, [
+      child_process.execFileSync(ffmpegBin, [
         '-y',
         '-i',
         rawAudioPath,
@@ -1636,7 +1723,7 @@ async function renderVerticalMp4ToTmp(params: {
         audioPath,
       ]);
     } else {
-      child_process.execFileSync(FFMPEG_BIN, [
+      child_process.execFileSync(ffmpegBin, [
         '-y',
         '-i',
         rawAudioPath,
@@ -1673,27 +1760,7 @@ async function renderVerticalMp4ToTmp(params: {
     fs.copyFileSync(fallbackImg, cardPath);
   }
 
-  let audioDuration = 8.0;
-  try {
-    const probeOutput = child_process
-      .execFileSync(FFPROBE_BIN, [
-        '-v',
-        'error',
-        '-show_entries',
-        'format=duration',
-        '-of',
-        'default=noprint_wrappers=1:nokey=1',
-        audioPath,
-      ])
-      .toString()
-      .trim();
-    const parsedDur = parseFloat(probeOutput);
-    if (!isNaN(parsedDur) && parsedDur > 0) {
-      audioDuration = parsedDur;
-    }
-  } catch (e) {
-    console.warn('Could not probe audio duration, using estimated duration:', e);
-  }
+  const audioDuration = probeAudioDurationSec(ffmpegBin, audioPath, 8.0);
 
   // 1080x1920 9:16 Vertical MP4 (Universal compatibility: Facebook Reels, YouTube Shorts, QuickTime, Windows, iOS, Android)
   const ffmpegArgs = [
@@ -1742,7 +1809,7 @@ async function renderVerticalMp4ToTmp(params: {
   ];
 
   await new Promise<void>((resolve, reject) => {
-    child_process.execFile(FFMPEG_BIN, ffmpegArgs, (error) => {
+    child_process.execFile(ffmpegBin, ffmpegArgs, (error) => {
       if (error) reject(error);
       else resolve();
     });
@@ -1802,10 +1869,11 @@ app.post('/api/video/preview-voice', async (req, res) => {
     const rawPath = path.join('/tmp', `${uid}_raw.${isWav ? 'wav' : 'mp3'}`);
     const outPath = path.join('/tmp', `${uid}_out.mp3`);
 
+    const ffmpegBin = await ensureFfmpegBinary();
     fs.writeFileSync(rawPath, rawBuffer);
     if (!speedAppliedNatively && Math.abs(parsedSpeed - 1.0) > 0.02) {
       const atempo = Math.max(0.5, Math.min(2.0, parsedSpeed));
-      child_process.execFileSync(FFMPEG_BIN, [
+      child_process.execFileSync(ffmpegBin, [
         '-y',
         '-i',
         rawPath,
@@ -1822,7 +1890,7 @@ app.post('/api/video/preview-voice', async (req, res) => {
         outPath,
       ]);
     } else {
-      child_process.execFileSync(FFMPEG_BIN, [
+      child_process.execFileSync(ffmpegBin, [
         '-y',
         '-i',
         rawPath,
@@ -2148,7 +2216,7 @@ Return strictly valid JSON with keys: seo_title, seo_meta_description, rewritten
       return res.json(finalizeAiPackage(JSON.parse(content)));
     }
 
-    // --- Provider 4: Google Gemini (gemini-3.8-flash / gemini-3.8-flash-lite) ---
+    // --- Provider 4: Google Gemini (gemini-4-hydrogen / gemini-3.1-flash-lite) ---
     const activeGeminiKey = apiKey || process.env.GEMINI_API_KEY;
     if (activeGeminiKey) {
       try {
@@ -2157,7 +2225,7 @@ Return strictly valid JSON with keys: seo_title, seo_meta_description, rewritten
           httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
         });
 
-        const targetModel = model || 'gemini-3.8-flash';
+        const targetModel = model || 'gemini-4-hydrogen';
         let geminiResponse: any = await withTimeout(
           client.models.generateContent({
             model: targetModel,
@@ -2173,7 +2241,7 @@ Return strictly valid JSON with keys: seo_title, seo_meta_description, rewritten
         if (!geminiResponse) {
           geminiResponse = await withTimeout(
             client.models.generateContent({
-              model: 'gemini-2.5-flash-lite',
+              model: 'gemini-3.1-flash-lite',
               contents: userPrompt,
               config: {
                 systemInstruction,
@@ -2338,7 +2406,7 @@ Return ONLY the plain spoken Bengali voiceover script text (no JSON, no markdown
           });
           let gemResp: any = await withAiTimeout(
             client.models.generateContent({
-              model: model || 'gemini-3.8-flash',
+              model: model || 'gemini-4-hydrogen',
               contents: userPrompt,
               config: { systemInstruction: summarySystemInstruction },
             }),
@@ -2348,7 +2416,7 @@ Return ONLY the plain spoken Bengali voiceover script text (no JSON, no markdown
           if (!gemResp?.text) {
             gemResp = await withAiTimeout(
               client.models.generateContent({
-                model: 'gemini-3.8-flash-lite',
+                model: 'gemini-3.1-flash-lite',
                 contents: userPrompt,
                 config: { systemInstruction: summarySystemInstruction },
               }),

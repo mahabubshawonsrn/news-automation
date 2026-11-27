@@ -10,7 +10,7 @@ An end-to-end, production-ready, **$0 operating cost** news ingestion, Gemini AI
 |---|---|---|---|
 | **Ingestion** | `feedparser` + `BeautifulSoup` | **$0** | Scrapes RSS feeds & extracts complete article bodies + lead images |
 | **Deduplication** | `SQLite` + SHA-256 URL hashing | **$0** | Zero duplicate runs; tracks WordPress, Facebook & YouTube IDs |
-| **AI Content** | Google Gemini (`gemini-3.8-flash`) | **$0** | Free tier (15 RPM / 1M tokens/min) with structured JSON schemas |
+| **AI Content** | Google Gemini (`gemini-2.5-flash`) | **$0** | Free tier (15 RPM / 1M tokens/min) with structured JSON schemas |
 | **Photo Card** | Python `Pillow` (PIL) + `libraqm` | **$0** | 1200x630 or 1080x1350 cards with unbroken Bengali conjuncts |
 | **Bengali Voice** | Microsoft `edge-tts` | **$0** | Natural neural voices (`bn-BD-PradeepNeural`, `bn-BD-NabanitaNeural`) |
 | **Vertical Video** | `FFmpeg` subprocess pipeline | **$0** | 1080x1920 (9:16) with blurred background & burned-in subtitles |

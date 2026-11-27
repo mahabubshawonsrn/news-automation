@@ -63,8 +63,20 @@ class VideoGenerator:
 
         logger.info("Synthesizing Bengali voiceover using voice '%s'...", self.voice)
 
-        # Clean any accidental markup or speaker tags from script
+        # Clean any accidental markup, speaker tags, or intro greetings from script
         clean_script = re.sub(r"\[.*?\]|\(.*?\)", "", script_text).strip()
+        clean_script = re.sub(
+            r"^\s*(?:নমস্কার|আসসালামু\s+আলাইকুম|সুপ্রিয়\s+দর্শক|সুপ্রিয়\s+দর্শক|প্রিয়\s+দর্শক|প্রিয়\s+দর্শক|স্বাগতম)[^।!?]{0,65}[।!?,:-]\s*",
+            "",
+            clean_script,
+        ).strip()
+        clean_script = re.sub(
+            r"^\s*(?:শুনছেন\s+আজকের\s+(?:বিশেষ|সর্বশেষ|প্রধান)\s+সংবাদ)[^।!?]{0,40}[।!?,:-]\s*",
+            "",
+            clean_script,
+        ).strip()
+        if not clean_script:
+            clean_script = script_text.strip()
 
         try:
             communicate = edge_tts.Communicate(
@@ -79,7 +91,7 @@ class VideoGenerator:
                 async for chunk in communicate.stream():
                     if chunk["type"] == "audio":
                         audio_file.write(chunk["data"])
-                    elif chunk["type"] in ("WordBoundary", "SentenceBoundary"):
+                    elif chunk["type"] == "WordBoundary":
                         sub_maker.feed(chunk)
 
             # Write SRT subtitle file
@@ -174,48 +186,64 @@ class VideoGenerator:
         srt_path: Path,
         output_video_path: Path,
         audio_duration: float,
-        title_banner: str = "AutoNews · ব্রেকিং আপডেট"
+        title_banner: str = "Potrica · ব্রেকিং আপডেট",
+        card_image_path: Optional[Path] = None,
     ) -> Path:
         """
         Renders 1080x1920 (9:16 vertical) MP4 video via direct FFmpeg commands:
-        1. Background: Blurred, zoomed version of featured image
-        2. Foreground: Centered news photo with smooth border
-        3. Audio: Synced edge-tts Bengali voiceover
-        4. Subtitles: Burned-in Bengali subtitles centered on screen
+        - When `card_image_path` is provided (default in multi-page pipeline), displays the
+          page's exact branded Photo Card centered cleanly on a dark studio canvas (matching
+          the Web App / Facebook Reels specification).
+        - Otherwise falls back to blurred photo + foreground + burned-in subtitles.
         """
+        target_dur = f"{max(3.5, float(audio_duration) + 0.35):.2f}"
+
+        if card_image_path and Path(card_image_path).exists():
+            logger.info("Rendering 1080x1920 Reel/Shorts MP4 from branded photo card: %s", card_image_path)
+            card_cmd = [
+                self.ffmpeg_bin,
+                "-y",
+                "-loop", "1",
+                "-framerate", "30",
+                "-t", target_dur,
+                "-i", str(card_image_path),
+                "-i", str(audio_path),
+                "-t", target_dur,
+                "-c:v", "libx264",
+                "-preset", "fast",
+                "-profile:v", "main",
+                "-level", "4.0",
+                "-pix_fmt", "yuv420p",
+                "-g", "30",
+                "-keyint_min", "15",
+                "-bf", "0",
+                "-c:a", "aac",
+                "-b:a", "192k",
+                "-ar", "44100",
+                "-ac", "2",
+                "-vf", "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(1080-iw)/2:(1920-ih)/2:color=#0b1120",
+                "-movflags", "+faststart",
+                str(output_video_path),
+            ]
+            subprocess.run(card_cmd, capture_output=True, text=True, check=True)
+            logger.info("Successfully generated branded 9:16 Reels/Shorts MP4 at: %s", output_video_path)
+            return output_video_path
+
         temp_img = output_video_path.parent / f"temp_{output_video_path.stem}.jpg"
         local_img = self._prepare_local_image(image_url, temp_img)
 
-        # Font configuration for burned-in subtitles
-        font_name = "Kalpurush"
-        font_file_arg = ""
-        kalpurush_ttf = config.FONTS_DIR / "Kalpurush.ttf"
-        if kalpurush_ttf.exists():
-            font_file_arg = f":fontsdir='{config.FONTS_DIR}'"
-
-        # Escape path for FFmpeg subtitles filter on Windows / Linux
-        # Passing clean filename when executing inside directory prevents colon/slash parsing errors
         srt_clean = str(srt_path.resolve()).replace("\\", "/").replace(":", "\\:")
 
-        # Build FFmpeg Filtergraph:
-        # [0:v] (still photo) looped
-        # Layer 1: Blurred background filling full 1080x1920 vertical canvas
-        # Layer 2: Main photo fitted in upper-center (1000x750 box)
-        # Layer 3: Burned-in subtitles positioned cleanly in bottom third (MarginV=260)
         filter_complex = (
-            # 1. Background: scale to fill 1080x1920, crop, apply cinematic boxblur & darken
             "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=20:5,eq=brightness=-0.15[bg];"
-            # 2. Foreground: scale to width 1000 preserving aspect, add subtle border
             "[0:v]scale=1000:750:force_original_aspect_ratio=decrease,pad=1000:750:(ow-iw)/2:(oh-ih)/2:black[fg];"
-            # 3. Overlay foreground onto blurred background
             "[bg][fg]overlay=(W-w)/2:320[comp];"
-            # 4. Burn in subtitles using libass with high-contrast styling
             f"[comp]subtitles='{srt_clean}':force_style='FontSize=22,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=3,Outline=3,Shadow=2,Alignment=2,MarginV=260'[v]"
         )
 
         cmd = [
             self.ffmpeg_bin,
-            "-y",  # Overwrite output
+            "-y",
             "-loop", "1",
             "-i", str(local_img),
             "-i", str(audio_path),
@@ -223,23 +251,27 @@ class VideoGenerator:
             "-map", "[v]",
             "-map", "1:a",
             "-c:v", "libx264",
+            "-profile:v", "main",
+            "-level", "4.0",
             "-pix_fmt", "yuv420p",
             "-preset", "veryfast",
             "-crf", "22",
             "-c:a", "aac",
             "-b:a", "192k",
-            "-t", str(audio_duration + 0.5),  # End slightly after audio
+            "-ar", "44100",
+            "-ac", "2",
+            "-movflags", "+faststart",
+            "-t", target_dur,
             "-shortest",
             str(output_video_path)
         ]
 
         logger.info("Executing FFmpeg rendering for vertical Shorts video...")
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            subprocess.run(cmd, capture_output=True, text=True, check=True)
             logger.info("Successfully generated vertical Shorts video at: %s", output_video_path)
         except subprocess.CalledProcessError as e:
             logger.warning("Complex FFmpeg filter failed (%s). Retrying without subtitles filter...", e.stderr[:200])
-            # Fallback filter without subtitles if libass has font path issue
             fallback_filter = (
                 "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=20:5,eq=brightness=-0.15[bg];"
                 "[0:v]scale=1000:750:force_original_aspect_ratio=decrease,pad=1000:750:(ow-iw)/2:(oh-ih)/2:black[fg];"
@@ -249,15 +281,16 @@ class VideoGenerator:
                 self.ffmpeg_bin, "-y", "-loop", "1", "-i", str(local_img), "-i", str(audio_path),
                 "-filter_complex", fallback_filter,
                 "-map", "[v]", "-map", "1:a",
-                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast",
-                "-c:a", "aac", "-b:a", "192k", "-t", str(audio_duration + 0.5), "-shortest",
+                "-c:v", "libx264", "-profile:v", "main", "-level", "4.0", "-pix_fmt", "yuv420p", "-preset", "veryfast",
+                "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2", "-movflags", "+faststart",
+                "-t", target_dur, "-shortest",
                 str(output_video_path)
             ]
             subprocess.run(fallback_cmd, capture_output=True, text=True, check=True)
             logger.info("Rendered video with fallback filter at: %s", output_video_path)
         finally:
-            # Clean up temporary download file
             if temp_img.exists():
                 temp_img.unlink(missing_ok=True)
 
         return output_video_path
+
