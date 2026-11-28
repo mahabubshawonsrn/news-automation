@@ -14,7 +14,7 @@ on:
         description: 'Max news articles to process'
         type: string
         required: false
-        default: '4s'
+        default: '4'
       routine_mode:
         description: 'Daily Routine & Weather mode'
         type: choice
