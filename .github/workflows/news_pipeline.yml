@@ -130,7 +130,7 @@ jobs:
           cd pipeline
           ROUTINE="${{ inputs.routine_mode || 'auto' }}"
           if [ "$ROUTINE" = "auto" ]; then
-            python daily_routine.py --auto --post
+            python daily_routine.py --routine auto --post
           else
             python daily_routine.py --routine "$ROUTINE" --post --force
           fi
